@@ -66,6 +66,7 @@ Mantener esta lista al día: es lo que hay que cuidar en cada sync.
 |---|---|---|
 | Vista opcional "Agent map" en el dashboard (iframe a `NEXT_PUBLIC_AGENT_MAP_URL`; oculta si no está) | `workspace/frontend/components/agent-map/`, `components/layout/*`, `lib/i18n/messages/*` | Posible, es genérica |
 | Kiro: no retomar una sesión si cambió el perfil o el prompt del agente | `packages/agent-connector/src/adapters/kiro.js`, `test/kiro.test.js` | Sí (es un bug del adaptador) |
+| Kiro: `KIRO_SESION_NUEVA=1` en el entorno del agente arranca una sesión nueva (`session/new`) por mensaje, con el repaso del canal; para agentes de rutina cuyas vueltas no deben acumularse en una sola conversación | `packages/agent-connector/src/adapters/kiro.js`, `test/kiro.test.js` | Posible (opción por agente) |
 
 ## Tests que fallan también en upstream
 

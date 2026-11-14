@@ -386,6 +386,26 @@ describe('KiroAdapter — session continuity', () => {
     }
   });
 
+  it('starts a fresh session for every message with KIRO_SESION_NUEVA=1, with the channel recap', async () => {
+    const a = makeAdapter({ agentEnv: { KIRO_AGENT: 'researcher', KIRO_SESION_NUEVA: '1' }, history: [{ content: 'earlier round', senderType: 'agent', senderName: 'kiro-bot' }] });
+    await send(a, 'first');
+    await send(a, 'second');
+    assert.equal(requests('session/load').length, 0);
+    assert.equal(requests('session/new').length, 2);
+    const blocks = lastRequest('session/prompt').params.prompt;
+    assert.match(blocks[0].text, /^<openagents_workspace_briefing>/);
+    assert.ok(blocks.some((b) => /earlier round/.test(b.text)), 'the recap still reaches the fresh session');
+    assert.equal(blocks[blocks.length - 1].text, 'second');
+  });
+
+  it('resumes as usual when KIRO_SESION_NUEVA is not 1', async () => {
+    const a = makeAdapter({ agentEnv: { KIRO_AGENT: 'researcher', KIRO_SESION_NUEVA: '0' } });
+    await send(a, 'first');
+    await send(a, 'second');
+    assert.equal(requests('session/load').length, 1);
+    assert.equal(requests('session/new').length, 1);
+  });
+
   it('replaces a session the CLI no longer has, once, and still answers', async () => {
     fs.mkdirSync(path.dirname(sessionsFile()), { recursive: true });
     fs.writeFileSync(sessionsFile(), JSON.stringify({

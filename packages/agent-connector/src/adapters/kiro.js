@@ -12,7 +12,9 @@
  *     server env; it is never in argv or written to disk by OpenAgents
  *     (whether Kiro persists session state including that env is up to Kiro)
  *   - session continuity per channel: the ACP session id is remembered and
- *     resumed with session/load from the same working directory
+ *     resumed with session/load from the same working directory, unless the
+ *     agent's env sets KIRO_SESION_NUEVA=1 (a fresh session per message, for
+ *     agents fired by a routine whose rounds must not pile up in one context)
  *
  * Decisions worth knowing before editing this file (the verified CLI facts
  * behind them are in kiro-runtime.js):
@@ -164,6 +166,9 @@ class KiroAdapter extends BaseAdapter {
    * carries that profile's instructions — neither is resumed across a change.
    */
   _resumableSession(channel, workingDir, agent, profile = null) {
+    // Opt-in per agent: every message starts with session/new (the channel
+    // recap still carries the latest messages).
+    if (String((this.agentEnv || {}).KIRO_SESION_NUEVA || '').trim() === '1') return null;
     const entry = this._channelSessions[channel];
     if (!entry || !entry.sessionId) return null;
     if (entry.workingDir && workingDir && entry.workingDir !== workingDir) return null;
