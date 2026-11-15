@@ -211,10 +211,12 @@ def _unique_slug(db: Session, workspace_id: str, base_slug: str, exclude_id: str
     slug = base_slug
     suffix = 1
     while True:
+        # Every status counts: a deleted entry keeps its row and its slug, and
+        # uq_knowledge_workspace_slug covers all of them, so skipping deleted
+        # rows here made re-creating a deleted title fail with a 500.
         query = select(KnowledgeEntry).where(
             KnowledgeEntry.workspace_id == workspace_id,
             KnowledgeEntry.slug == slug,
-            KnowledgeEntry.status == "active",
         )
         if exclude_id:
             query = query.where(KnowledgeEntry.id != exclude_id)

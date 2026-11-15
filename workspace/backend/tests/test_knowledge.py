@@ -165,6 +165,24 @@ class TestDeleteKnowledge:
         )
         assert list_resp.json()["data"]["total"] == 0
 
+    def test_recreate_after_delete_with_same_title(self, client, workspace):
+        # A deleted entry keeps its row (and its slug) and the slug is unique per
+        # workspace across every status, so a new entry with the same title must
+        # get another slug instead of failing with a 500.
+        body = {"network": workspace["id"], "title": "Same Title", "content": "one"}
+        first = client.post("/v1/knowledge", json=body, headers=_headers(workspace)).json()["data"]
+        client.delete(f"/v1/knowledge/{first['id']}?network={workspace['id']}", headers=_headers(workspace))
+
+        again = client.post("/v1/knowledge", json=body, headers=_headers(workspace))
+        assert again.status_code == 200, again.text
+        assert again.json()["data"]["slug"] == "same-title-2"
+
+        other = client.post("/v1/knowledge", json={**body, "title": "Other"}, headers=_headers(workspace)).json()["data"]
+        renamed = client.put(f"/v1/knowledge/{other['id']}",
+                             json={"network": workspace["id"], "title": "Same Title"}, headers=_headers(workspace))
+        assert renamed.status_code == 200, renamed.text
+        assert renamed.json()["data"]["slug"] == "same-title-3"
+
 
 @pytest.fixture
 def person(db, workspace, monkeypatch):
