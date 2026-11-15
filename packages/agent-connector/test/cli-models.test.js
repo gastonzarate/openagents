@@ -4,7 +4,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('events');
 const {
-  listCliModels, supportsCliModels, cliModelsWithKey, parseCodexModels, parseClaudeModels, parseQoderModels,
+  listCliModels, supportsCliModels, cliModelsWithKey, parseCodexModels, parseClaudeModels, parseQoderModels, parseKiroModels,
 } = require('../src/cli-models');
 
 /** What `codex debug models` prints, cut down to the fields that are read. */
@@ -177,10 +177,38 @@ describe('parseQoderModels', () => {
   });
 });
 
+describe('parseKiroModels', () => {
+  // `kiro-cli chat --list-models` (kiro-cli 3.3), cut down.
+  const LISTING = [
+    'Available models (* = default):',
+    '',
+    '* auto                 1.00x credits      Models chosen by task for optimal usage and consistent quality',
+    '  claude-opus-5.5      2.00x credits      Claude Opus 5.5 model with 1M context window',
+    '  claude-sonnet-5.5    1.30x credits      Claude Sonnet 5.5 model with 1M context window',
+    '  \u001b[2mclaude-haiku-5.5\u001b[0m     0.06x credits      Claude Haiku 5.5 model with 1M context window',
+    '  claude-sonnet-5.5    1.30x credits      repeated',
+    '',
+  ].join('\n');
+
+  it('keeps every id in order, auto included, with its credit multiplier in the label', () => {
+    assert.deepEqual(parseKiroModels(LISTING), [
+      { id: 'auto', label: 'auto · 1.00x' },
+      { id: 'claude-opus-5.5', label: 'claude-opus-5.5 · 2.00x' },
+      { id: 'claude-sonnet-5.5', label: 'claude-sonnet-5.5 · 1.30x' },
+      { id: 'claude-haiku-5.5', label: 'claude-haiku-5.5 · 0.06x' },
+    ]);
+  });
+
+  it('lists nothing from an error message', () => {
+    assert.deepEqual(parseKiroModels('error: Not logged in. Run: kiro-cli login'), []);
+  });
+});
+
 describe('listCliModels', () => {
   it('knows which CLIs can be asked', () => {
     assert.equal(supportsCliModels('codex'), true);
     assert.equal(supportsCliModels('claude'), true);
+    assert.equal(supportsCliModels('kiro'), true);
     assert.equal(supportsCliModels('gemini'), false);
     assert.equal(supportsCliModels('constructor'), false);
   });
@@ -209,6 +237,7 @@ describe('listCliModels', () => {
   it('asks Qoder with its token, and keeps a first start from editing rc files', async () => {
     assert.equal(cliModelsWithKey('qoder'), true);
     assert.equal(cliModelsWithKey('qoder-cn'), true);
+    assert.equal(cliModelsWithKey('kiro'), true);
     assert.equal(cliModelsWithKey('codex'), false);
     const { calls, spawnImpl } = fakeSpawn(answers('MODEL\nAuto\nLite\n'));
     const res = await listCliModels(
@@ -220,6 +249,15 @@ describe('listCliModels', () => {
     assert.equal(calls[0].options.env.QODER_PERSONAL_ACCESS_TOKEN, 'pat-123456789');
     assert.equal(calls[0].options.env.QODER_NO_RC, '1');
     assert.deepEqual(res.models.map((m) => m.id), ['Auto', 'Lite']);
+  });
+
+  it('asks Kiro for its list, with a KIRO_API_KEY too', async () => {
+    const { calls, spawnImpl } = fakeSpawn(answers('Available models (* = default):\n* auto  1.00x credits  x\n  claude-sonnet-5.5  1.30x credits  y\n'));
+    const res = await listCliModels(connector({ typeEnv: { KIRO_API_KEY: 'ksk-123456789' } }), 'kiro', { spawnImpl });
+    assert.deepEqual(calls[0].args, ['chat', '--list-models']);
+    assert.equal(calls[0].options.stdio[0], 'ignore');
+    assert.equal(calls[0].options.env.KIRO_API_KEY, 'ksk-123456789');
+    assert.deepEqual(res.models.map((m) => m.id), ['auto', 'claude-sonnet-5.5']);
   });
 
   it('asks on the sign-in, without the key saved for the type', async () => {
