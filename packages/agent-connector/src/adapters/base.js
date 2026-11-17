@@ -417,6 +417,18 @@ class BaseAdapter {
     return configuredModel(this.agentType, this.agentEnv);
   }
 
+  /**
+   * Fold the workspace's per-agent skill switches into disabledModules. The
+   * modules switched off in the daemon's own config (the adapter was built
+   * with them) stay off whatever the workspace says: the operator of the
+   * machine sets a floor that a setting in the workspace UI cannot lift.
+   */
+  _applyWorkspaceSkills(enabledSkills) {
+    const { skillsToDisabledModules } = require('../skill-catalog');
+    if (!this._localDisabledModules) this._localDisabledModules = new Set(this.disabledModules || []);
+    this.disabledModules = new Set([...this._localDisabledModules, ...skillsToDisabledModules(enabledSkills)]);
+  }
+
   async run() {
     this._running = true;
 
@@ -431,8 +443,7 @@ class BaseAdapter {
       ]);
       const self = agents.find((a) => a.agentName === this.agentName);
       if (self && self.enabledSkills) {
-        const { skillsToDisabledModules } = require('../skill-catalog');
-        this.disabledModules = skillsToDisabledModules(self.enabledSkills);
+        this._applyWorkspaceSkills(self.enabledSkills);
         this._log(`Synced skills from workspace: disabled=[${[...this.disabledModules].join(',')}]`);
       }
       if (self && self.model) {

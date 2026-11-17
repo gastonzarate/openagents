@@ -742,9 +742,8 @@ class KimiAdapter extends LlmDirectAdapter {
     if (!fs.existsSync(bin)) return null;
     const args = [bin, 'mcp-server'];
     const disabled = this.disabledModules || new Set();
-    if (disabled.has('files')) args.push('--disable-files');
-    if (disabled.has('browser')) args.push('--disable-browser');
-    if (disabled.has('knowledge')) args.push('--disable-knowledge');
+    // Every module switched off for this agent: the server drops its tools.
+    for (const m of [...disabled].sort()) args.push(`--disable-${m}`);
     return { command: process.execPath, args };
   }
 

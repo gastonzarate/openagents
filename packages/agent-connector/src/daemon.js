@@ -2239,9 +2239,13 @@ async _runNodeCommand(n, cmd) {
   }
 
   _agentConfigFingerprint(agentCfg) {
+    // The modules switched off are part of what the running adapter was
+    // built with: without them here a reload kept the old set until a restart.
     return JSON.stringify({
       network: agentCfg.network || '',
       env: agentCfg.env || {},
+      skills: agentCfg.skills || {},
+      disabled_modules: Array.isArray(agentCfg.disabled_modules) ? [...agentCfg.disabled_modules].sort() : [],
     });
   }
 

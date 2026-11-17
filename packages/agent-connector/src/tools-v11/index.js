@@ -11,9 +11,12 @@ const modules = [
   require('./presence-handoff'),  // M3/M6 — presence detail + structured hand-off
   require('./brief'),             // M5 — shared work brief
 ];
+// The name under which an agent can have each one switched off (mcp-server MODULES).
+const MODULE_KEYS = ['handoff', 'brief'];
 
-function toolDefs() {
-  return modules.flatMap((m) => m.defs || []);
+/** The tool definitions, without the modules in `disabled` (a Set of module keys). */
+function toolDefs(disabled = new Set()) {
+  return modules.flatMap((m, i) => (disabled.has(MODULE_KEYS[i]) ? [] : m.defs || []));
 }
 
 async function dispatch(server, name, args, helpers) {

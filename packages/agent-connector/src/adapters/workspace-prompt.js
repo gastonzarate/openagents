@@ -727,18 +727,21 @@ function buildGuardrails() {
  * The MCP tool-reference block for Claude in `mcp` tool mode. Each line names
  * a native `workspace_*` MCP tool the agent can call directly.
  */
-function buildClaudeMcpToolBlock() {
+function buildClaudeMcpToolBlock(disabledModules = new Set()) {
+  const on = (m) => !disabledModules.has(m);
+  // A line per tool the agent really has: one told to use a tool of a module
+  // that is switched off gets "tool does not exist" for following the briefing.
   return (
     'Use workspace_get_history to read previous messages.\n' +
     'Use workspace_get_agents to see other agents.\n' +
-    'Use workspace_put_todos to track your progress. ALWAYS create a to-do list when given multiple tasks or multi-step work.\n' +
-    'Use workspace_create_timer to set a reminder that wakes you up later.\n' +
-    'Use workspace_create_routine to set up recurring scheduled tasks (e.g. daily reviews).\n' +
-    'Use workspace_update_routine to change an existing routine — its schedule, task or paused state — instead of cancelling and recreating it.\n' +
-    'Use workspace_send_notification to send a notification to the workspace inbox when you complete a task or have important results.\n' +
+    (on('todos') ? 'Use workspace_put_todos to track your progress. ALWAYS create a to-do list when given multiple tasks or multi-step work.\n' : '') +
+    (on('timers') ? 'Use workspace_create_timer to set a reminder that wakes you up later.\n' : '') +
+    (on('routines') ? 'Use workspace_create_routine to set up recurring scheduled tasks (e.g. daily reviews).\n' : '') +
+    (on('routines') ? 'Use workspace_update_routine to change an existing routine — its schedule, task or paused state — instead of cancelling and recreating it.\n' : '') +
+    (on('notifications') ? 'Use workspace_send_notification to send a notification to the workspace inbox when you complete a task or have important results.\n' : '') +
     'Use workspace_request_approval BEFORE deploying, spending money, emailing customers, deleting data, or any irreversible action; it blocks until a person decides. If it returns PENDING, stop and end your turn — the decision arrives as a message in the thread.\n' +
-    'Use workspace_write_knowledge to create or update shared knowledge base entries that persist across conversations.\n' +
-    'Use workspace_read_knowledge to read knowledge entries by ID or slug (from @knowledge:slug mentions).\n'
+    (on('knowledge') && on('knowledge-write') ? 'Use workspace_write_knowledge to create or update shared knowledge base entries that persist across conversations.\n' : '') +
+    (on('knowledge') ? 'Use workspace_read_knowledge to read knowledge entries by ID or slug (from @knowledge:slug mentions).\n' : '')
   );
 }
 
@@ -892,11 +895,11 @@ function buildPinnedSections({ toolMode = 'mcp', mode = 'execute', glossary = nu
  * writeAccess? }. Off by default — other adapters that reuse this builder
  * (e.g. Gemini) are unaffected unless they pass it.
  */
-function buildClaudeSystemPrompt({ agentName, workspaceId, channelName, mode = 'execute', browserEnabled = false, toolMode = 'mcp', glossary = null, model = null }) {
+function buildClaudeSystemPrompt({ agentName, workspaceId, channelName, mode = 'execute', browserEnabled = false, toolMode = 'mcp', glossary = null, model = null, disabledModules = new Set() }) {
   const skillName = workspaceSkillName(agentName);
   const parts = [];
   parts.push(buildWorkspaceIdentity(agentName, workspaceId, channelName, mode, toolMode, model));
-  parts.push(toolMode === 'skills' ? buildClaudeSkillsToolBlock(skillName) : buildClaudeMcpToolBlock());
+  parts.push(toolMode === 'skills' ? buildClaudeSkillsToolBlock(skillName) : buildClaudeMcpToolBlock(disabledModules));
   parts.push(buildBrowserDirective(browserEnabled));
   parts.push(buildCollaborationPrompt(toolMode, skillName));
 

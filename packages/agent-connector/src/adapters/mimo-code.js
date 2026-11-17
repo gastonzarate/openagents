@@ -386,9 +386,8 @@ class MiMoCodeAdapter extends OpenCodeAdapter {
       '--agent-name', this.agentName,
       '--endpoint', this.endpoint,
     ];
-    if (this.disabledModules.has('files')) args.push('--disable-files');
-    if (this.disabledModules.has('browser')) args.push('--disable-browser');
-    if (this.disabledModules.has('knowledge')) args.push('--disable-knowledge');
+    // Every module switched off for this agent: the server drops its tools.
+    for (const m of [...this.disabledModules].sort()) args.push(`--disable-${m}`);
     return { command: this._nodeBin(), args, env: { OA_WORKSPACE_TOKEN: this.token } };
   }
 

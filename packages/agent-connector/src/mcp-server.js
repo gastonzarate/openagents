@@ -27,8 +27,10 @@ const v11 = require('./tools-v11');
 /**
  * Tool modules an agent can have switched off. `knowledge-write` leaves the
  * Knowledge readable and drops the tools that create, change or delete entries.
+ * `handoff` (hand-offs and presence: a hand-off wakes another agent) and
+ * `brief` (the shared work brief) are the v1.1 tools.
  */
-const MODULES = ['files', 'search', 'browser', 'tunnel', 'todos', 'timers', 'routines', 'notifications', 'knowledge', 'knowledge-write'];
+const MODULES = ['files', 'search', 'browser', 'tunnel', 'todos', 'timers', 'routines', 'notifications', 'knowledge', 'knowledge-write', 'handoff', 'brief'];
 
 /** The modules named by `--disable-<module>` flags of the mcp-server command. */
 function disabledModulesFromFlags(flags) {
@@ -585,8 +587,8 @@ function buildToolDefs(disabledModules) {
     );
   }
 
-  // -- v1.1 milestone tools (always on) --
-  tools.push(...v11.toolDefs());
+  // -- v1.1 milestone tools (on unless their module is switched off) --
+  tools.push(...v11.toolDefs(disabledModules));
 
   return tools;
 }

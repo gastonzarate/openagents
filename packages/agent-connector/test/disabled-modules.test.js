@@ -15,7 +15,7 @@ const ALL = names([]);
 
 describe('workspace tool modules', () => {
   it('lists every module that can be switched off', () => {
-    assert.deepEqual(MODULES, ['files', 'search', 'browser', 'tunnel', 'todos', 'timers', 'routines', 'notifications', 'knowledge', 'knowledge-write']);
+    assert.deepEqual(MODULES, ['files', 'search', 'browser', 'tunnel', 'todos', 'timers', 'routines', 'notifications', 'knowledge', 'knowledge-write', 'handoff', 'brief']);
   });
 
   it('drops the tools of each disabled module and nothing else', () => {
@@ -43,7 +43,7 @@ describe('workspace tool modules', () => {
   it('with every module off only the core, approval and v1.1 tools are left', () => {
     const left = names(MODULES);
     assert.ok(left.includes('workspace_get_history') && left.includes('workspace_request_approval'));
-    for (const n of left) assert.doesNotMatch(n, /file|browser|fetch_url|image|tunnel|todo|timer|routine|notification|knowledge/, n);
+    for (const n of left) assert.doesNotMatch(n, /file|browser|fetch_url|image|tunnel|todo|timer|routine|notification|knowledge|handoff|brief|availability/, n);
   });
 });
 
@@ -99,5 +99,68 @@ describe('kiro adapter', () => {
     const { args } = adapter._workspaceMcpServer('general');
     for (const m of ['routines', 'knowledge-write', 'files', 'tunnel']) assert.ok(args.includes(`--disable-${m}`), m);
     assert.ok(!args.includes('--disable-knowledge') && !args.includes('--disable-notifications'));
+  });
+});
+
+describe('hand-off and brief tools', () => {
+  it('are modules too: an agent without them cannot wake another agent or rewrite the shared brief', () => {
+    assert.deepEqual(ALL.filter((n) => !names(['handoff']).includes(n)), ['workspace_agent_availability', 'workspace_handoff', 'workspace_get_handoffs']);
+    assert.deepEqual(ALL.filter((n) => !names(['brief']).includes(n)), ['workspace_get_brief', 'workspace_update_brief']);
+  });
+
+  it('a call to a disabled hand-off is refused', async () => {
+    const server = new McpServer({
+      endpoint: 'https://example.test', workspaceId: 'ws-1', token: 'test-token', channelName: 'general', agentName: 'a',
+      disabledModules: new Set(['handoff']), wsClient: {},
+    });
+    await assert.rejects(server._dispatch('workspace_handoff', { to: 'other', task: 'x' }), /disabled for this agent/);
+  });
+});
+
+describe('workspace skill sync', () => {
+  const adapter = (disabled) => new KiroAdapter({
+    workspaceId: 'ws-1', channelName: 'general', token: 'tok', agentName: 'kiro-test', endpoint: 'https://example.test',
+    disabledModules: new Set(disabled),
+  });
+
+  it('adds to the modules disabled in the local config, never lifts them', () => {
+    const a = adapter(['routines', 'knowledge-write', 'handoff']);
+    a._applyWorkspaceSkills({ browser: false, files: false, knowledge: true, routines: true });
+    assert.deepEqual([...a.disabledModules].sort(), ['browser', 'files', 'handoff', 'knowledge-write', 'routines']);
+    // A later sync with everything enabled in the workspace still leaves the local ones off.
+    a._applyWorkspaceSkills({ browser: true, files: true });
+    assert.deepEqual([...a.disabledModules].sort(), ['handoff', 'knowledge-write', 'routines']);
+  });
+
+  it('without local config behaves as before: the workspace switches decide', () => {
+    const a = adapter([]);
+    a._applyWorkspaceSkills({ browser: false });
+    assert.deepEqual([...a.disabledModules], ['browser']);
+  });
+});
+
+describe('daemon reload', () => {
+  it('sees a change of disabled_modules or skills as a change of the agent', () => {
+    const { Daemon } = require('../src/daemon');
+    const fp = (cfg) => Daemon.prototype._agentConfigFingerprint.call({}, cfg);
+    const base = { network: 'ws', env: { A: '1' } };
+    assert.equal(fp(base), fp({ ...base }));
+    assert.notEqual(fp(base), fp({ ...base, disabled_modules: ['routines'] }));
+    assert.notEqual(fp({ ...base, disabled_modules: ['routines'] }), fp({ ...base, disabled_modules: ['routines', 'files'] }));
+    assert.notEqual(fp(base), fp({ ...base, skills: { browser: false } }));
+  });
+});
+
+describe('tool briefing', () => {
+  const { buildClaudeMcpToolBlock } = require('../src/adapters/workspace-prompt');
+
+  it('names only the tools the agent has', () => {
+    const all = buildClaudeMcpToolBlock();
+    for (const tool of ['workspace_put_todos', 'workspace_create_timer', 'workspace_create_routine', 'workspace_send_notification', 'workspace_write_knowledge', 'workspace_read_knowledge']) assert.ok(all.includes(tool), tool);
+    const few = buildClaudeMcpToolBlock(new Set(['todos', 'timers', 'routines', 'knowledge-write']));
+    for (const tool of ['workspace_put_todos', 'workspace_create_timer', 'workspace_create_routine', 'workspace_update_routine', 'workspace_write_knowledge']) assert.ok(!few.includes(tool), tool);
+    for (const tool of ['workspace_get_history', 'workspace_send_notification', 'workspace_request_approval', 'workspace_read_knowledge']) assert.ok(few.includes(tool), tool);
+    const none = buildClaudeMcpToolBlock(new Set(['knowledge', 'notifications']));
+    assert.ok(!none.includes('knowledge') && !none.includes('workspace_send_notification'));
   });
 });

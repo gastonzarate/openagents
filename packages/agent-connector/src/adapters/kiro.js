@@ -715,6 +715,7 @@ class KiroAdapter extends BaseAdapter {
       model: this.modelLabel(),
       browserEnabled,
       toolMode: 'mcp',
+      disabledModules: this.disabledModules,
       ...this.pinnedPromptOpts(channel),
     });
     const briefingHash = crypto.createHash('sha256').update(briefing).digest('hex').slice(0, 16);
