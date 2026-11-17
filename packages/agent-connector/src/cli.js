@@ -1388,7 +1388,7 @@ async function main() {
     login: () => cmdLogin(connector, flags, positional),
     update: () => cmdUpdate(connector),
     'mcp-server': () => {
-      const { runMcpServer } = require('./mcp-server');
+      const { runMcpServer, disabledModulesFromFlags } = require('./mcp-server');
       const workspaceId = flags['workspace-id'] || process.env.OPENAGENTS_WORKSPACE_ID;
       const channelName = flags['channel-name'] || process.env.OPENAGENTS_CHANNEL_NAME || 'general';
       const agentName = flags['agent-name'] || process.env.OPENAGENTS_AGENT_NAME || 'agent';
@@ -1399,13 +1399,10 @@ async function main() {
         process.exitCode = 1;
         return;
       }
-      const disabledModules = new Set();
-      if (flags['disable-files']) disabledModules.add('files');
-      if (flags['disable-browser']) disabledModules.add('browser');
-      // Without this the server still registers the knowledge tools, and in
-      // execute mode --dangerously-skip-permissions makes the allowlist a
-      // suggestion, not a boundary.
-      if (flags['disable-knowledge']) disabledModules.add('knowledge');
+      // One --disable-<module> flag per module. Without them the server still
+      // registers the tools, and in execute mode --dangerously-skip-permissions
+      // makes the allowlist a suggestion, not a boundary.
+      const disabledModules = disabledModulesFromFlags(flags);
       runMcpServer({ workspaceId, channelName, agentName, endpoint, token, disabledModules });
     },
   };

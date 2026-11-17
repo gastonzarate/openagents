@@ -286,9 +286,8 @@ class KiroAdapter extends BaseAdapter {
       '--agent-name', this.agentName,
       '--endpoint', this.endpoint,
     ];
-    if (this.disabledModules.has('files')) args.push('--disable-files');
-    if (this.disabledModules.has('browser')) args.push('--disable-browser');
-    if (this.disabledModules.has('knowledge')) args.push('--disable-knowledge');
+    // Every module switched off for this agent: the server drops its tools.
+    for (const m of [...this.disabledModules].sort()) args.push(`--disable-${m}`);
     const env = { OA_WORKSPACE_TOKEN: this.token };
     const requester = this.requesterEmailFor(channel);
     if (requester) env.OPENAGENTS_REQUESTER_EMAIL = requester;

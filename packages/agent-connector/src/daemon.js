@@ -2021,7 +2021,7 @@ async _runNodeCommand(n, cmd) {
 
   async _adapterLoop(name, agentCfg, info, network) {
     const { createAdapter } = require('./adapters');
-    const { skillsToDisabledModules } = require('./skill-catalog');
+    const { disabledModulesFor } = require('./skill-catalog');
     const { redactDiagnostic } = require('./adapters/health-status');
     const agentType = agentCfg.type || 'openclaw';
     const endpoint = network.endpoint || 'https://workspace-endpoint.openagents.org';
@@ -2042,7 +2042,7 @@ async _runNodeCommand(n, cmd) {
         agentType,
         configDir: this.config.configDir,
         openclawAgentId: agentCfg.openclaw_agent_id || 'main',
-        disabledModules: skillsToDisabledModules(agentCfg.skills),
+        disabledModules: disabledModulesFor(agentCfg),
         agentEnv: this._buildAgentEnv(agentCfg),
         // Always give the agent a real, writable working directory. Without an
         // explicit `path`, adapters used to fall back to process.cwd(), which on

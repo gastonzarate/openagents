@@ -112,6 +112,25 @@ function skillsToDisabledModules(skills) {
 }
 
 /**
+ * The modules switched off for an agent: what its `skills` switches disable
+ * plus the names in `disabled_modules`, a plain list for modules that have no
+ * switch in the catalog (search, notifications, knowledge-write). Names that
+ * are not a module are ignored.
+ *
+ * @param {{skills?: Object.<string, boolean>, disabled_modules?: string[]}|null|undefined} agentCfg
+ * @returns {Set<string>}
+ */
+function disabledModulesFor(agentCfg) {
+  const { MODULES } = require('./mcp-server');
+  const cfg = agentCfg && typeof agentCfg === 'object' ? agentCfg : {};
+  const disabled = skillsToDisabledModules(cfg.skills);
+  if (Array.isArray(cfg.disabled_modules)) {
+    for (const m of cfg.disabled_modules) if (MODULES.includes(m)) disabled.add(m);
+  }
+  return disabled;
+}
+
+/**
  * Return default skill state: {id: defaultEnabled} for all toggleable skills.
  */
 function getSkillDefaults() {
@@ -122,4 +141,4 @@ function getSkillDefaults() {
   return defaults;
 }
 
-module.exports = { SKILL_CATALOG, skillsToDisabledModules, getSkillDefaults };
+module.exports = { SKILL_CATALOG, skillsToDisabledModules, disabledModulesFor, getSkillDefaults };

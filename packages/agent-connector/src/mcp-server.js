@@ -24,6 +24,17 @@ const _activeTunnels = {};
 
 const v11 = require('./tools-v11');
 
+/**
+ * Tool modules an agent can have switched off. `knowledge-write` leaves the
+ * Knowledge readable and drops the tools that create, change or delete entries.
+ */
+const MODULES = ['files', 'search', 'browser', 'tunnel', 'todos', 'timers', 'routines', 'notifications', 'knowledge', 'knowledge-write'];
+
+/** The modules named by `--disable-<module>` flags of the mcp-server command. */
+function disabledModulesFromFlags(flags) {
+  return new Set(MODULES.filter((m) => flags && flags[`disable-${m}`]));
+}
+
 function buildToolDefs(disabledModules) {
   const tools = [
     // -- Workspace core (always enabled) --
@@ -542,6 +553,10 @@ function buildToolDefs(disabledModules) {
           },
         },
       },
+    );
+  }
+  if (!disabledModules.has('knowledge') && !disabledModules.has('knowledge-write')) {
+    tools.push(
       {
         name: 'workspace_write_knowledge',
         description: 'Create or update a knowledge base entry. Knowledge entries are workspace-global markdown documents accessible to all agents via @knowledge:slug mentions.',
@@ -639,6 +654,11 @@ class McpServer {
     this.requesterEmail = requesterEmail;
     this.disabledModules = disabledModules || new Set();
     this.tools = buildToolDefs(this.disabledModules);
+    // Tools of the modules switched off for this agent. The list above hides
+    // them; this refuses a call that names one anyway (a client is free to ask
+    // for a tool it was never shown).
+    const listed = new Set(this.tools.map((t) => t.name));
+    this.disabledTools = new Set(buildToolDefs(new Set()).map((t) => t.name).filter((n) => !listed.has(n)));
   }
 
   start() {
@@ -697,6 +717,7 @@ class McpServer {
   }
 
   async _dispatch(name, args) {
+    if (this.disabledTools.has(name)) throw new Error(`Tool disabled for this agent: ${name}`);
     const text = (t) => ({ content: [{ type: 'text', text: t }] });
     const image = (data, mime) => ({ content: [{ type: 'image', data, mimeType: mime }] });
 
@@ -1312,4 +1333,4 @@ function runMcpServer(opts) {
   server.start();
 }
 
-module.exports = { McpServer, runMcpServer, buildToolDefs };
+module.exports = { McpServer, runMcpServer, buildToolDefs, MODULES, disabledModulesFromFlags };
