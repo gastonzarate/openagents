@@ -29,7 +29,70 @@ const { isPostinstallStub } = require('../postinstall-stub');
 
 const IS_WINDOWS = process.platform === 'win32';
 
+/**
+ * Openews: perfil cerrado del agente, en su directorio de trabajo (lo escribe
+ * scripts/v2/sync.js). Con él, el agente corre como corría en Kiro: su prompt
+ * como system prompt, sus MCP y una lista cerrada de herramientas, SIN
+ * --dangerously-skip-permissions (en modo -p lo que no está permitido se
+ * rechaza), sin terminal ni archivos, y sin los MCP del usuario
+ * (--strict-mcp-config). Un perfil ilegible frena el turno: nunca corre abierto.
+ */
+const PERFIL_ARCHIVO = 'perfil-claude.json';
+// Herramientas propias de Claude Code que un agente con perfil nunca tiene, salvo
+// que el perfil las nombre en `tools` (defensa además de --tools).
+const HERRAMIENTAS_PROPIAS = ['Bash', 'BashOutput', 'KillShell', 'Edit', 'MultiEdit', 'Write', 'NotebookEdit', 'Read', 'Glob', 'Grep', 'Task', 'Agent', 'WebSearch', 'WebFetch', 'Skill', 'SlashCommand', 'LS'];
+
 class ClaudeAdapter extends BaseAdapter {
+  /**
+   * El perfil validado, o null si no hay archivo. Lanza si existe pero no sirve.
+   * @param {string} dir directorio de trabajo del agente
+   */
+  static _leerPerfil(dir) {
+    const file = path.join(dir, PERFIL_ARCHIVO);
+    let raw;
+    try { raw = fs.readFileSync(file, 'utf-8'); } catch (e) {
+      if (e && e.code === 'ENOENT') return null;
+      throw new Error(`No se pudo leer ${file}: ${e.message}`);
+    }
+    const p = JSON.parse(raw);
+    const lista = (v, k) => {
+      if (v === undefined) return [];
+      if (!Array.isArray(v) || v.some((x) => typeof x !== 'string' || !x)) throw new Error(`${PERFIL_ARCHIVO}: ${k} debe ser una lista de nombres`);
+      return v;
+    };
+    const tools = lista(p.tools, 'tools');
+    for (const t of tools) if (!HERRAMIENTAS_PROPIAS.includes(t)) throw new Error(`${PERFIL_ARCHIVO}: herramienta desconocida "${t}"`);
+    const promptFile = p.prompt ? path.resolve(dir, p.prompt) : null;
+    if (promptFile && !fs.existsSync(promptFile)) throw new Error(`${PERFIL_ARCHIVO}: no existe el prompt ${promptFile}`);
+    const servers = p.mcpServers && typeof p.mcpServers === 'object' ? p.mcpServers : {};
+    if (servers['openagents-workspace']) throw new Error(`${PERFIL_ARCHIVO}: el MCP openagents-workspace lo pone el conector`);
+    return {
+      model: typeof p.model === 'string' && p.model.trim() ? p.model.trim() : null,
+      promptFile,
+      tools,
+      mcpServers: servers,
+      allowedTools: lista(p.allowedTools, 'allowedTools'),
+      disallowedTools: lista(p.disallowedTools, 'disallowedTools'),
+      sesionNueva: p.sesionNueva === true,
+      env: p.env && typeof p.env === 'object' ? p.env : {},
+    };
+  }
+
+  /** `${VAR}` del perfil reemplazado con el entorno del agente (el token de OpenDB nunca va al perfil). Pura. */
+  static _expandirEnv(valor, env) {
+    if (typeof valor === 'string') return valor.replace(/\$\{([A-Z_][A-Z0-9_]*)\}/g, (_, k) => (env && env[k] != null ? String(env[k]) : ''));
+    if (Array.isArray(valor)) return valor.map((v) => ClaudeAdapter._expandirEnv(v, env));
+    if (valor && typeof valor === 'object') {
+      return Object.fromEntries(Object.entries(valor).map(([k, v]) => [k, ClaudeAdapter._expandirEnv(v, env)]));
+    }
+    return valor;
+  }
+
+  /** Perfil del agente (null sin archivo). */
+  _perfil() {
+    return ClaudeAdapter._leerPerfil(this.workingDir || defaultAgentWorkdir(this.agentName));
+  }
+
   /**
    * The env the spawned `claude` CLI runs with. Pure — takes the agent's env
    * and returns a new object; nothing here reads `this`.
@@ -491,13 +554,24 @@ class ClaudeAdapter extends BaseAdapter {
 
     const cmd = [claudeBin, '-p', prompt, '--output-format', 'stream-json', '--verbose'];
 
-    cmd.push('--append-system-prompt', systemPrompt);
-    // Workspace-picked model (agent profile panel). Absent = CLI's own default.
-    if (this.workspaceModel) {
-      cmd.push('--model', this.workspaceModel);
+    const perfil = this._perfil();
+    if (perfil) {
+      // El prompt del agente reemplaza al de Claude Code (que es de programación), como el perfil de Kiro.
+      const propio = perfil.promptFile ? fs.readFileSync(perfil.promptFile, 'utf-8').trim() : '';
+      cmd.push('--system-prompt', `${propio}\n\n${systemPrompt.trim()}`);
+    } else {
+      cmd.push('--append-system-prompt', systemPrompt);
+    }
+    // El modelo del perfil manda; si no, el del workspace (agent profile panel). Ninguno = el del CLI.
+    const model = (perfil && perfil.model) || this.workspaceModel;
+    if (model) {
+      cmd.push('--model', model);
     }
     const disallowedTools = ['AskUserQuestion', 'CronCreate', 'CronDelete', 'CronList', 'ScheduleWakeup'];
-    if (browserEnabled) {
+    if (perfil) {
+      disallowedTools.push(...HERRAMIENTAS_PROPIAS.filter((t) => !perfil.tools.includes(t)), ...perfil.disallowedTools);
+    }
+    if (browserEnabled && !disallowedTools.includes('WebFetch')) {
       // Hard-ban the native WebFetch: it can't render JS and bypasses the
       // workspace fetch chain. Prompt-level bans proved insufficient.
       // WebSearch stays allowed (pure search, no page fetching).
@@ -512,12 +586,13 @@ class ClaudeAdapter extends BaseAdapter {
     }
 
     // ── Skills mode: write SKILL.md, no MCP server ──
-    if (this.toolMode === 'skills') {
+    // (Un agente con perfil nunca: skills necesita terminal.)
+    if (this.toolMode === 'skills' && !perfil) {
       return this._buildSkillsCmd(cmd, channelName);
     }
 
     // ── MCP mode (default): spawn MCP server ──
-    return this._buildMcpCmd(cmd, channelName);
+    return this._buildMcpCmd(cmd, channelName, perfil);
   }
 
   /**
@@ -567,7 +642,7 @@ class ClaudeAdapter extends BaseAdapter {
   /**
    * MCP mode (default): spawn MCP server subprocess for workspace tools.
    */
-  _buildMcpCmd(cmd, channelName) {
+  _buildMcpCmd(cmd, channelName, perfil = null) {
     // Mode-dependent permission and tool flags
     const pfx = 'mcp__openagents-workspace__';
     const mcpTools = [
@@ -615,7 +690,14 @@ class ClaudeAdapter extends BaseAdapter {
     mcpTools.push(`${pfx}workspace_get_todos`, `${pfx}workspace_list_timers`, `${pfx}workspace_list_routines`);
     mcpWriteTools.push(`${pfx}workspace_put_todos`, `${pfx}workspace_create_timer`, `${pfx}workspace_cancel_timer`, `${pfx}workspace_create_routine`, `${pfx}workspace_update_routine`, `${pfx}workspace_cancel_routine`);
 
-    if (this._mode === 'plan') {
+    if (perfil) {
+      // Lista cerrada: solo estas herramientas existen (--tools) y se aceptan (--allowedTools);
+      // sin --dangerously-skip-permissions, cualquier otra llamada se rechaza.
+      // Las del workspace las recorta el propio servidor con --disable-<módulo>.
+      cmd.push('--tools', perfil.tools.join(','));
+      cmd.push('--allowedTools', 'mcp__openagents-workspace', ...perfil.tools, ...perfil.allowedTools);
+      cmd.push('--strict-mcp-config');
+    } else if (this._mode === 'plan') {
       cmd.push('--permission-mode', 'plan');
       cmd.push('--allowedTools', ...mcpTools, 'Read', 'Glob', 'Grep');
     } else {
@@ -689,12 +771,17 @@ class ClaudeAdapter extends BaseAdapter {
         },
       },
     };
+    if (perfil) {
+      // Los MCP del agente, con los ${VAR} de su entorno (el token de OpenDB) ya resueltos.
+      Object.assign(mcpConfig.mcpServers, ClaudeAdapter._expandirEnv(perfil.mcpServers, this.agentEnv || process.env));
+    }
 
-    // Write MCP config to temp file (avoids cmd.exe JSON quoting issues)
+    // Write MCP config to temp file (avoids cmd.exe JSON quoting issues).
+    // Solo para el dueño: lleva el token del workspace y, con perfil, el de OpenDB.
     const mcpDir = path.join(os.homedir(), '.openagents', 'mcp-configs');
-    fs.mkdirSync(mcpDir, { recursive: true });
+    fs.mkdirSync(mcpDir, { recursive: true, mode: 0o700 });
     const mcpFile = path.join(mcpDir, `mcp-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
-    fs.writeFileSync(mcpFile, JSON.stringify(mcpConfig));
+    fs.writeFileSync(mcpFile, JSON.stringify(mcpConfig), { mode: 0o600 });
     cmd.push('--mcp-config', mcpFile);
 
     return { cmd, mcpConfigFile: mcpFile };
@@ -1336,6 +1423,23 @@ class ClaudeAdapter extends BaseAdapter {
     const sender = msg.senderName || msg.senderType || 'user';
     this._log(`Processing message from ${sender} in ${msgChannel}: ${content.slice(0, 80)}...`);
 
+    // Openews: un perfil que no se puede leer frena el turno (nunca corre sin sus límites).
+    let perfil;
+    try { perfil = this._perfil(); } catch (e) {
+      this._log(`Perfil inválido: ${e.message}`);
+      try { await this.sendError(msgChannel, `Perfil del agente inválido: ${this._redact(e.message)}`); } catch {}
+      return;
+    }
+    // Una sesión nueva por mensaje (como KIRO_SESION_NUEVA): las vueltas no se acumulan en un contexto.
+    // El resumen del canal sigue llegando abajo, porque no hay sesión que retomar.
+    if (perfil && perfil.sesionNueva) {
+      await this._killPersistentProc(msgChannel);
+      if (this._channelSessions[msgChannel]) {
+        delete this._channelSessions[msgChannel];
+        this._saveSessions();
+      }
+    }
+
     // Auto-title + resume-from on first encounter
     if (!this._titledSessions.has(msgChannel)) {
       this._titledSessions.add(msgChannel);
@@ -1456,7 +1560,7 @@ class ClaudeAdapter extends BaseAdapter {
     let mcpConfigFile = null;
     let cmd;
 
-    const cleanEnv = ClaudeAdapter._buildChildEnv(this.agentEnv || process.env);
+    const cleanEnv = { ...ClaudeAdapter._buildChildEnv(this.agentEnv || process.env), ...((perfil && perfil.env) || {}) };
 
     // Spawn a persistent process and send the first message via stdin
     let effectiveContent = content;
@@ -1597,6 +1701,8 @@ class ClaudeAdapter extends BaseAdapter {
     if (mcpConfigFile) {
       try { fs.unlinkSync(mcpConfigFile); } catch {}
     }
+    // Con sesión nueva por mensaje no se reusa el proceso: se cierra con sus MCP al terminar la vuelta.
+    if (perfil && perfil.sesionNueva) await this._killPersistentProc(msgChannel);
   }
 }
 
