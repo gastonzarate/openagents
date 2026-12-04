@@ -29,6 +29,25 @@ const { redactSecrets, formatAttachmentsForPrompt, decodeConsoleOutput, BENIGN_C
 const { buildOpenclawSystemPrompt } = require('./workspace-prompt');
 
 const IS_WINDOWS = process.platform === 'win32';
+
+/*
+ * Openews: perfil del agente en su directorio de trabajo (lo escribe
+ * scripts/v2/sync.js). Con perfil, Codex corre con sus MCP y solo las
+ * herramientas permitidas de cada uno (enabled_tools), las llamadas MCP
+ * aprobadas solas, sandbox workspace-write (sin red para la terminal) y el
+ * prompt del agente como developer_instructions. La config va en un perfil
+ * de Codex temporal ($CODEX_HOME/<nombre>.config.toml, 0600, `-p`) que se
+ * borra al terminar: los tokens nunca van a la línea de comandos.
+ */
+const PERFIL_CODEX = 'perfil-codex.json';
+
+/** Valor TOML de un string, lista u objeto plano (los strings JSON son strings básicos de TOML). Pura. */
+function tomlValor(v) {
+  if (Array.isArray(v)) return `[${v.map(tomlValor).join(', ')}]`;
+  if (v && typeof v === 'object') return `{ ${Object.entries(v).map(([k, x]) => `${JSON.stringify(k)} = ${tomlValor(x)}`).join(', ')} }`;
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+  return JSON.stringify(String(v));
+}
 const MAX_HISTORY_ENTRIES = 50;
 // Direct API mode has no tools, so an attached file reaches the model only as
 // text inside the message. This caps how much goes in: a spec fits, and a log
@@ -412,6 +431,94 @@ class CodexAdapter extends BaseAdapter {
   // CLI subprocess mode (primary)
   // ------------------------------------------------------------------
 
+  /** El perfil validado, o null si no hay archivo. Lanza si existe pero no sirve: nunca corre abierto. */
+  static _leerPerfil(dir) {
+    const file = path.join(dir || '', PERFIL_CODEX);
+    if (!dir || !fs.existsSync(file)) return null;
+    const p = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    const servers = p.mcpServers || {};
+    if (typeof servers !== 'object' || Array.isArray(servers)) throw new Error(`${PERFIL_CODEX}: mcpServers debe ser un objeto`);
+    if (servers['openagents-workspace']) throw new Error(`${PERFIL_CODEX}: el MCP openagents-workspace lo pone el conector`);
+    for (const [n, s] of Object.entries(servers)) {
+      if (!/^[a-zA-Z0-9_-]+$/.test(n)) throw new Error(`${PERFIL_CODEX}: nombre de MCP inválido "${n}"`);
+      if (!s || (!s.command && !s.url)) throw new Error(`${PERFIL_CODEX}: el MCP ${n} necesita command o url`);
+    }
+    const promptFile = p.prompt ? path.resolve(dir, p.prompt) : null;
+    if (promptFile && !fs.existsSync(promptFile)) throw new Error(`${PERFIL_CODEX}: no existe el prompt ${promptFile}`);
+    return {
+      rol: p.rol || null,
+      model: p.model || null,
+      esfuerzo: p.esfuerzo || null,
+      promptFile,
+      webSearch: p.webSearch === true,
+      mcpServers: servers,
+      enabledTools: p.enabledTools || {},
+      disabledTools: p.disabledTools || {},
+      sesionNueva: p.sesionNueva !== false,
+      startupTimeoutSec: Number(p.startupTimeoutSec) || 120,
+      toolTimeoutSec: Number(p.toolTimeoutSec) || 300,
+    };
+  }
+
+  /** `${VAR}` reemplazado con el entorno del agente (el token de OpenDB nunca va al perfil). Pura. */
+  static _expandirEnv(valor, env) {
+    if (typeof valor === 'string') return valor.replace(/\$\{([A-Z_][A-Z0-9_]*)\}/g, (_, k) => (env && env[k] != null ? String(env[k]) : ''));
+    if (Array.isArray(valor)) return valor.map((v) => CodexAdapter._expandirEnv(v, env));
+    if (valor && typeof valor === 'object') return Object.fromEntries(Object.entries(valor).map(([k, v]) => [k, CodexAdapter._expandirEnv(v, env)]));
+    return valor;
+  }
+
+  /**
+   * El config.toml del perfil temporal. `workspace`: el MCP del workspace ({command, args, env}) o null. Pura.
+   * Cada MCP del agente con sus herramientas permitidas (enabled_tools) o todas menos las ocultas (disabled_tools).
+   */
+  static _tomlPerfil(perfil, { workspace = null, env = {}, prompt = '' } = {}) {
+    const out = [
+      `approval_policy = "never"`,
+      `sandbox_mode = "workspace-write"`,
+      `web_search = ${perfil.webSearch ? '"live"' : '"disabled"'}`,
+    ];
+    if (perfil.model) out.push(`model = ${tomlValor(perfil.model)}`);
+    if (perfil.esfuerzo) out.push(`model_reasoning_effort = ${tomlValor(perfil.esfuerzo)}`);
+    if (prompt) out.push(`developer_instructions = ${tomlValor(prompt)}`);
+    const servers = { ...(workspace ? { 'openagents-workspace': workspace } : {}), ...CodexAdapter._expandirEnv(perfil.mcpServers, env) };
+    for (const [n, s] of Object.entries(servers)) {
+      out.push('', `[mcp_servers.${JSON.stringify(n)}]`);
+      if (s.url) {
+        out.push(`url = ${tomlValor(s.url)}`);
+        if (s.headers && Object.keys(s.headers).length) out.push(`http_headers = ${tomlValor(s.headers)}`);
+      } else {
+        out.push(`command = ${tomlValor(s.command)}`, `args = ${tomlValor(s.args || [])}`);
+        if (s.env && Object.keys(s.env).length) out.push(`env = ${tomlValor(s.env)}`);
+      }
+      out.push(`startup_timeout_sec = ${perfil.startupTimeoutSec}`, `tool_timeout_sec = ${perfil.toolTimeoutSec}`, `default_tools_approval_mode = "approve"`);
+      if (perfil.enabledTools[n]) out.push(`enabled_tools = ${tomlValor(perfil.enabledTools[n])}`);
+      if (perfil.disabledTools[n] && perfil.disabledTools[n].length) out.push(`disabled_tools = ${tomlValor(perfil.disabledTools[n])}`);
+    }
+    return `${out.join('\n')}\n`;
+  }
+
+  /** El MCP del workspace (como en claude.js), o null si no se encuentra el conector. */
+  _mcpWorkspace(channelName) {
+    const bin = path.resolve(__dirname, '..', '..', 'bin', 'agent-connector.js');
+    if (!fs.existsSync(bin)) return null;
+    const args = [bin, 'mcp-server', '--workspace-id', this.workspaceId, '--channel-name', channelName, '--agent-name', this.agentName, '--endpoint', this.endpoint];
+    for (const m of [...this.disabledModules].sort()) args.push(`--disable-${m}`);
+    return { command: process.execPath, args, env: { OA_WORKSPACE_TOKEN: this.token } };
+  }
+
+  /** Escribe el perfil temporal de Codex; devuelve { nombre, file }. */
+  _escribirPerfilCodex(perfil, channelName) {
+    const env = this.agentEnv || process.env;
+    const prompt = perfil.promptFile ? fs.readFileSync(perfil.promptFile, 'utf-8').trim() : '';
+    const toml = CodexAdapter._tomlPerfil(perfil, { workspace: this._mcpWorkspace(channelName), env, prompt });
+    const home = env.CODEX_HOME || path.join(os.homedir(), '.codex');
+    const nombre = `oa-${(this.agentName || 'agente').replace(/[^a-zA-Z0-9_-]/g, '')}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const file = path.join(home, `${nombre}.config.toml`);
+    fs.writeFileSync(file, toml, { mode: 0o600 });
+    return { nombre, file };
+  }
+
   /** The workspace picker can change the model while this adapter is running. */
   _effectiveModel() {
     const workspaceModel = String(this.workspaceModel || '').trim();
@@ -439,6 +546,26 @@ class CodexAdapter extends BaseAdapter {
     if (this._directApiKey) env.OPENAI_API_KEY = this._directApiKey;
     if (this._directBaseUrl) env.OPENAI_BASE_URL = this._directBaseUrl;
 
+    let perfil = null;
+    try { perfil = CodexAdapter._leerPerfil(this.workingDir); } catch (e) {
+      await this.sendError(msgChannel, `⚠️ **Codex couldn't run** — perfil inválido: ${e.message}`);
+      return;
+    }
+    let perfilCodex = null;
+    if (perfil) {
+      try { perfilCodex = this._escribirPerfilCodex(perfil, msgChannel); } catch (e) {
+        await this.sendError(msgChannel, `⚠️ **Codex couldn't run** — no se pudo escribir el perfil: ${e.message}`);
+        return;
+      }
+    }
+    try {
+      await this._correrSubprocess(content, msgChannel, attachments, env, effectiveModel, perfil, perfilCodex);
+    } finally {
+      if (perfilCodex) { try { fs.unlinkSync(perfilCodex.file); } catch {} }
+    }
+  }
+
+  async _correrSubprocess(content, msgChannel, attachments, env, effectiveModel, perfil, perfilCodex) {
     const context = this._buildSystemContext(msgChannel);
     const fullPrompt = `${context}\n\n---\n\nUser message:\n${content}${this._attachmentInstructions(attachments)}`;
 
@@ -447,10 +574,15 @@ class CodexAdapter extends BaseAdapter {
     for (let attempt = 0; attempt < 2; attempt++) {
       const cmd = [this._codexBin, 'exec'];
 
-      cmd.push('--json', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check');
+      if (perfilCodex) {
+        // Perfil cerrado: sandbox, MCP y modelo los pone el perfil temporal (ver _tomlPerfil).
+        cmd.push('--json', '-p', perfilCodex.nombre, '-s', 'workspace-write', '--skip-git-repo-check');
+      } else {
+        cmd.push('--json', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check');
+      }
 
-      // Model override
-      if (effectiveModel) {
+      // Model override (con perfil, manda el modelo del perfil)
+      if (effectiveModel && !(perfil && perfil.model)) {
         cmd.push('-m', effectiveModel);
       }
 
@@ -482,7 +614,8 @@ class CodexAdapter extends BaseAdapter {
       // follow-up. That read as a stale thread, the id was dropped and the
       // turn reran fresh, which is why a CLI-mode agent never remembered
       // anything past its first message. Verified against codex-cli 0.154.0.
-      const threadId = this._channelThreads[msgChannel];
+      // Con perfil y sesionNueva, cada mensaje es una vuelta nueva (como KIRO_SESION_NUEVA).
+      const threadId = perfil && perfil.sesionNueva ? null : this._channelThreads[msgChannel];
       if (threadId && attempt === 0) {
         cmd.push('resume', threadId);
       }
