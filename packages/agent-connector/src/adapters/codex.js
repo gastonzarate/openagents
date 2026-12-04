@@ -34,12 +34,15 @@ const IS_WINDOWS = process.platform === 'win32';
  * Openews: perfil del agente en su directorio de trabajo (lo escribe
  * scripts/v2/sync.js). Con perfil, Codex corre con sus MCP y solo las
  * herramientas permitidas de cada uno (enabled_tools), las llamadas MCP
- * aprobadas solas, sandbox workspace-write (sin red para la terminal) y el
+ * aprobadas solas, sin terminal ni escritura de archivos (sandbox read-only
+ * y FEATURES_APAGADAS: como en Kiro, solo MCP y búsqueda web) y el
  * prompt del agente como developer_instructions. La config va en un perfil
  * de Codex temporal ($CODEX_HOME/<nombre>.config.toml, 0600, `-p`) que se
  * borra al terminar: los tokens nunca van a la línea de comandos.
  */
 const PERFIL_CODEX = 'perfil-codex.json';
+/** Herramientas propias de Codex que un agente con perfil no tiene (terminal, navegador, imágenes, subagentes, apps). */
+const FEATURES_APAGADAS = ['shell_tool', 'unified_exec', 'shell_snapshot', 'apps', 'plugins', 'browser_use', 'computer_use', 'in_app_browser', 'image_generation', 'multi_agent', 'view_image'];
 
 /** Valor TOML de un string, lista u objeto plano (los strings JSON son strings básicos de TOML). Pura. */
 function tomlValor(v) {
@@ -475,12 +478,13 @@ class CodexAdapter extends BaseAdapter {
   static _tomlPerfil(perfil, { workspace = null, env = {}, prompt = '' } = {}) {
     const out = [
       `approval_policy = "never"`,
-      `sandbox_mode = "workspace-write"`,
+      `sandbox_mode = "read-only"`,
       `web_search = ${perfil.webSearch ? '"live"' : '"disabled"'}`,
     ];
     if (perfil.model) out.push(`model = ${tomlValor(perfil.model)}`);
     if (perfil.esfuerzo) out.push(`model_reasoning_effort = ${tomlValor(perfil.esfuerzo)}`);
     if (prompt) out.push(`developer_instructions = ${tomlValor(prompt)}`);
+    out.push('', '[features]', ...FEATURES_APAGADAS.map((f) => `${f} = false`));
     const servers = { ...(workspace ? { 'openagents-workspace': workspace } : {}), ...CodexAdapter._expandirEnv(perfil.mcpServers, env) };
     for (const [n, s] of Object.entries(servers)) {
       out.push('', `[mcp_servers.${JSON.stringify(n)}]`);
@@ -576,7 +580,7 @@ class CodexAdapter extends BaseAdapter {
 
       if (perfilCodex) {
         // Perfil cerrado: sandbox, MCP y modelo los pone el perfil temporal (ver _tomlPerfil).
-        cmd.push('--json', '-p', perfilCodex.nombre, '-s', 'workspace-write', '--skip-git-repo-check');
+        cmd.push('--json', '-p', perfilCodex.nombre, '-s', 'read-only', '--skip-git-repo-check');
       } else {
         cmd.push('--json', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check');
       }
