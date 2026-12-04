@@ -1498,7 +1498,12 @@ class BaseAdapter {
           this._stopNoticeSent.delete(channel);
           this._stoppingChannels.delete(channel);
           this._channelTriggerId[channel] = current.messageId || null;
-          await this._handleMessage(current);
+          const freno = this._frenoVueltas();
+          if (freno) {
+            // Openews (T-91): tope de vueltas por hora, para que un ida y vuelta entre agentes no se vuelva un bucle.
+            this._log(`Freno de vueltas en ${channel}: ${freno}; mensaje descartado`, 'warn');
+            try { await this.sendStatus(channel, `freno: ${freno}, no corro esta vuelta`); } catch {}
+          } else await this._handleMessage(current);
         }
       } catch (e) {
         this._log(`Error ${first ? 'in channel worker' : 'processing queued message'} for ${channel}: ${e.message}`, 'error');
@@ -2009,6 +2014,20 @@ class BaseAdapter {
    * Process a single incoming message. Must be implemented by subclasses.
    * @param {object} msg
    */
+  /**
+   * Openews (T-91): con OPENEWS_MAX_VUELTAS_HORA en el entorno del agente, como mucho esa cantidad de vueltas
+   * en los últimos 60 minutos. Devuelve el motivo si hay que frenar (y no cuenta la vuelta) o null si corre
+   * (y la cuenta). Sin la variable, nunca frena.
+   */
+  _frenoVueltas(ahora = Date.now()) {
+    const max = Number(this.agentEnv && this.agentEnv.OPENEWS_MAX_VUELTAS_HORA);
+    if (!Number.isFinite(max) || max <= 0) return null;
+    this._vueltasHora = (this._vueltasHora || []).filter((t) => ahora - t < 3600000);
+    if (this._vueltasHora.length >= max) return `${this._vueltasHora.length} vueltas en la última hora (tope ${max})`;
+    this._vueltasHora.push(ahora);
+    return null;
+  }
+
   async _handleMessage(_msg) {
     throw new Error('_handleMessage must be implemented by subclass');
   }
