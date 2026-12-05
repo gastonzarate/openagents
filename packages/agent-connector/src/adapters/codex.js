@@ -26,7 +26,7 @@ const https = require('https');
 const { whereBinary } = require('../paths');
 const BaseAdapter = require('./base');
 const { redactSecrets, formatAttachmentsForPrompt, decodeConsoleOutput, BENIGN_CLI_OUTPUT, networkErrorText } = require('./utils');
-const { buildOpenclawSystemPrompt } = require('./workspace-prompt');
+const { buildOpenclawSystemPrompt, buildClaudeSystemPrompt } = require('./workspace-prompt');
 
 const IS_WINDOWS = process.platform === 'win32';
 
@@ -330,8 +330,20 @@ class CodexAdapter extends BaseAdapter {
     return decodeConsoleOutput(buf, isWindows);
   }
 
-  _buildSystemContext(channelName) {
-    const base = buildOpenclawSystemPrompt({
+  _buildSystemContext(channelName, { mcp = false } = {}) {
+    // Openews (T-91): con perfil cerrado no hay terminal, así que las recetas
+    // curl del workspace no sirven (el detective anotaba «falta herramienta de
+    // ejecución REST» en cada vuelta). El workspace llega como MCP: se usa el
+    // prompt de herramientas MCP, que además no lleva el token.
+    const base = mcp ? buildClaudeSystemPrompt({
+      agentName: this.agentName,
+      workspaceId: this.workspaceId,
+      channelName,
+      mode: this._mode,
+      toolMode: 'mcp',
+      model: this.modelLabel(),
+      disabledModules: this.disabledModules,
+    }) : buildOpenclawSystemPrompt({
       agentName: this.agentName,
       workspaceId: this.workspaceId,
       channelName,
@@ -515,12 +527,13 @@ class CodexAdapter extends BaseAdapter {
   _escribirPerfilCodex(perfil, channelName) {
     const env = this.agentEnv || process.env;
     const prompt = perfil.promptFile ? fs.readFileSync(perfil.promptFile, 'utf-8').trim() : '';
-    const toml = CodexAdapter._tomlPerfil(perfil, { workspace: this._mcpWorkspace(channelName), env, prompt });
+    const workspace = this._mcpWorkspace(channelName);
+    const toml = CodexAdapter._tomlPerfil(perfil, { workspace, env, prompt });
     const home = env.CODEX_HOME || path.join(os.homedir(), '.codex');
     const nombre = `oa-${(this.agentName || 'agente').replace(/[^a-zA-Z0-9_-]/g, '')}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const file = path.join(home, `${nombre}.config.toml`);
     fs.writeFileSync(file, toml, { mode: 0o600 });
-    return { nombre, file };
+    return { nombre, file, workspaceMcp: !!workspace };
   }
 
   /** The workspace picker can change the model while this adapter is running. */
@@ -570,7 +583,7 @@ class CodexAdapter extends BaseAdapter {
   }
 
   async _correrSubprocess(content, msgChannel, attachments, env, effectiveModel, perfil, perfilCodex) {
-    const context = this._buildSystemContext(msgChannel);
+    const context = this._buildSystemContext(msgChannel, { mcp: !!(perfilCodex && perfilCodex.workspaceMcp) });
     const fullPrompt = `${context}\n\n---\n\nUser message:\n${content}${this._attachmentInstructions(attachments)}`;
 
     // Run up to 2 attempts: first with resume, then fresh if stale
