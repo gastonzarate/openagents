@@ -1498,8 +1498,22 @@ class BaseAdapter {
           this._stopNoticeSent.delete(channel);
           this._stoppingChannels.delete(channel);
           this._channelTriggerId[channel] = current.messageId || null;
-          const freno = this._frenoVueltas();
-          if (freno) {
+          const diferido = this._diferirPedido(current, channel);
+          const sinTrabajo = diferido ? null : await this._frenoVueltasGuarda(channel);
+          const tope = diferido || sinTrabajo ? null : this._topeDia(Date.now(), false);
+          const freno = diferido || sinTrabajo || tope ? null : this._frenoVueltas();
+          if (!diferido && !sinTrabajo && !tope && !freno) this._topeDia(Date.now(), true);
+          if (diferido) {
+            // Openews (T-91): el pedido de este remitente no despierta al agente; lo entrega el despertador.
+            this._log(`Pedido de ${diferido} en ${channel} guardado para el despertador; no corro la vuelta ahora`, 'info');
+          } else if (tope) {
+            // Openews (T-91): tope de vueltas por día del grupo (editor y auditor comparten uno).
+            this._log(`Tope diario en ${channel}: ${tope}; mensaje descartado`, 'warn');
+            try { await this.sendStatus(channel, `tope diario: ${tope}, no corro esta vuelta`); } catch {}
+          } else if (sinTrabajo) {
+            // Openews (T-91): la guarda del agente dice que no tiene trabajo; no se corre la vuelta.
+            this._log(`Guarda en ${channel}: ${sinTrabajo}; mensaje descartado`, 'info');
+          } else if (freno) {
             // Openews (T-91): tope de vueltas por hora, para que un ida y vuelta entre agentes no se vuelva un bucle.
             this._log(`Freno de vueltas en ${channel}: ${freno}; mensaje descartado`, 'warn');
             try { await this.sendStatus(channel, `freno: ${freno}, no corro esta vuelta`); } catch {}
@@ -2026,6 +2040,83 @@ class BaseAdapter {
     if (this._vueltasHora.length >= max) return `${this._vueltasHora.length} vueltas en la última hora (tope ${max})`;
     this._vueltasHora.push(ahora);
     return null;
+  }
+
+  /**
+   * Openews (T-91): con OPENEWS_GUARDA (ruta de un script de node y sus argumentos, separados por espacios) y
+   * OPENEWS_GUARDA_CANALES (canales separados por coma), antes de una vuelta en esos canales corre la guarda.
+   * Si sale con 3, el agente no tiene trabajo: devuelve el motivo y la vuelta no se corre. Con cualquier otra
+   * salida (0, un error, un tiempo agotado) devuelve null y la vuelta corre: ante la duda, no se pierde trabajo.
+   * `correr` (para las pruebas): async (argv) => { status, stdout }. Corre aparte: no frena a los demás agentes del daemon.
+   */
+  async _frenoVueltasGuarda(channel, correr) {
+    const env = this.agentEnv || {};
+    const guarda = String(env.OPENEWS_GUARDA || '').trim();
+    const canales = String(env.OPENEWS_GUARDA_CANALES || '').split(',').map((c) => c.trim()).filter(Boolean);
+    if (!guarda || !canales.includes(channel)) return null;
+    const argv = guarda.split(/\s+/);
+    try {
+      const r = await (correr ? correr(argv) : new Promise((resolve) => {
+        require('child_process').execFile(process.execPath, argv, { env: { ...process.env, ...env }, encoding: 'utf8', timeout: 60000 },
+          (err, stdout) => resolve({ status: err ? (typeof err.code === 'number' ? err.code : -1) : 0, stdout }));
+      }));
+      if (r && r.status === 3) return String(r.stdout || '').trim() || 'sin trabajo';
+      if (r && r.status !== 0) this._log(`Guarda en ${channel} salió con ${r.status}: corro la vuelta igual`, 'warn');
+    } catch (e) {
+      this._log(`Guarda en ${channel} falló (${e.message}): corro la vuelta igual`, 'warn');
+    }
+    return null;
+  }
+
+  /**
+   * Openews (T-91): tope de vueltas en 24 horas compartido por un grupo de agentes (editor y auditor). Con
+   * OPENEWS_TOPE_DIA (número) y OPENEWS_TOPE_DIA_ARCHIVO (JSON con los inicios de las vueltas del grupo, que
+   * comparten los agentes del grupo). Devuelve el motivo si el grupo llegó al tope, o null. Con `registrar` cuenta
+   * la vuelta. Si el archivo no se puede leer, cuenta desde cero (no frena por un archivo roto).
+   */
+  _topeDia(ahora = Date.now(), registrar = false) {
+    const env = this.agentEnv || {};
+    const max = Number(env.OPENEWS_TOPE_DIA);
+    const archivo = String(env.OPENEWS_TOPE_DIA_ARCHIVO || '').trim();
+    if (!Number.isFinite(max) || max <= 0 || !archivo) return null;
+    const fs = require('fs');
+    let vueltas = [];
+    try { const j = JSON.parse(fs.readFileSync(archivo, 'utf8')); if (Array.isArray(j.vueltas)) vueltas = j.vueltas; } catch {}
+    vueltas = vueltas.filter((v) => v && Number.isFinite(v.t) && ahora - v.t < 86400000);
+    if (!registrar) return vueltas.length >= max ? `${vueltas.length} vueltas del grupo en 24 h (tope ${max})` : null;
+    vueltas.push({ t: ahora, agente: this.agentName || null });
+    try {
+      const tmp = `${archivo}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ vueltas }));
+      fs.renameSync(tmp, archivo);
+    } catch (e) { this._log(`Tope diario: no pude escribir ${archivo}: ${e.message}`, 'warn'); }
+    return null;
+  }
+
+  /**
+   * Openews (T-91): con OPENEWS_DIFERIR_DE (remitentes separados por coma) y OPENEWS_DIFERIR_ARCHIVO, un mensaje
+   * de uno de esos remitentes no corre una vuelta: se agrega como línea JSON al archivo y lo entrega el despertador
+   * (scripts/v2/despertador.js) en la próxima vuelta del agente. Devuelve el remitente si lo guardó, o null.
+   * Si no lo puede guardar, devuelve null y la vuelta corre: no se pierde el pedido.
+   */
+  _diferirPedido(msg, channel) {
+    const env = this.agentEnv || {};
+    const de = String(env.OPENEWS_DIFERIR_DE || '').split(',').map((x) => x.trim()).filter(Boolean);
+    const archivo = String(env.OPENEWS_DIFERIR_ARCHIVO || '').trim();
+    const remitente = msg && (msg.senderName || msg.sender_name);
+    // Solo en los canales con esos prefijos (por defecto las tareas, `task:`): el despertador publica en el canal de
+    // rutinas con el mismo remitente y esas vueltas tienen que correr.
+    const en = String(env.OPENEWS_DIFERIR_EN || 'task:').split(',').map((x) => x.trim()).filter(Boolean);
+    if (!de.length || !archivo || !remitente || !de.includes(remitente)) return null;
+    if (!en.some((pre) => String(channel || '').startsWith(pre))) return null;
+    try {
+      const texto = String(msg.content || msg.text || '').slice(0, 4000);
+      require('fs').appendFileSync(archivo, `${JSON.stringify({ t: new Date().toISOString(), de: remitente, canal: channel, id: msg.messageId || null, texto })}\n`);
+      return remitente;
+    } catch (e) {
+      this._log(`No pude guardar el pedido de ${remitente} (${e.message}): corro la vuelta`, 'warn');
+      return null;
+    }
   }
 
   async _handleMessage(_msg) {
