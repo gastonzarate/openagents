@@ -780,6 +780,11 @@ class CodexAdapter extends BaseAdapter {
               : (item.filename || '');
             try { await this.sendStatus(msgChannel, `**Editing:** \`${filename}\``); } catch {}
             this._log(`File change: ${filename}`);
+          } else if (item.type && item.type !== 'reasoning' && item.type !== 'error') {
+            // MCP and code-mode tool calls (mcp_tool_call, web_search, ...)
+            // also split the narration from the final answer: without this,
+            // the reply carried every progress note before the verdict.
+            hasToolUseSinceLastText = true;
           }
         } else if (eventType === 'turn.failed') {
           const error = event.error || {};

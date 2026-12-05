@@ -644,3 +644,59 @@ describe('Codex — what counts as a stale thread', () => {
     assert.match(sent[0].m, /lost its connection/);
   });
 });
+
+// Field case (T-98): the auditor on Codex narrated progress between MCP calls
+// and its reply to the editor carried every note before the verdict.
+describe('Codex — the reply is the text after the last tool call', () => {
+  const IS_WINDOWS = process.platform === 'win32';
+  let root;
+  let bin;
+  before(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'oa-codex-reply-'));
+    const events = [
+      { type: 'thread.started', thread_id: 't-9' },
+      { type: 'turn.started' },
+      { type: 'item.completed', item: { id: 'a', type: 'agent_message', text: 'Voy a revisar la noticia.' } },
+      { type: 'item.completed', item: { id: 'b', type: 'mcp_tool_call', server: 'opendb', tool: 'query', status: 'completed' } },
+      { type: 'item.completed', item: { id: 'c', type: 'reasoning', text: 'pienso' } },
+      { type: 'item.completed', item: { id: 'd', type: 'agent_message', text: 'Encontré una omisión.' } },
+      { type: 'item.completed', item: { id: 'e', type: 'web_search', query: 'pliego' } },
+      { type: 'item.completed', item: { id: 'f', type: 'agent_message', text: '@editor Noticia devuelta.' } },
+      { type: 'turn.completed', usage: {} },
+    ];
+    const entry = path.join(root, 'fake-codex.js');
+    fs.writeFileSync(entry, [
+      "process.stdin.resume();",
+      "process.stdin.on('end', () => {",
+      `  for (const e of ${JSON.stringify(events)}) process.stdout.write(JSON.stringify(e) + '\\n');`,
+      "});",
+    ].join('\n'));
+    if (IS_WINDOWS) {
+      bin = path.join(root, 'codex.cmd');
+      fs.writeFileSync(bin, '@ECHO off\r\n"%_prog%"  "%dp0%\\fake-codex.js" %*\r\n');
+    } else {
+      fs.writeFileSync(path.join(root, 'codex'), `#!/bin/sh\nexec "${process.execPath}" "${entry}" "$@"\n`);
+      fs.chmodSync(path.join(root, 'codex'), 0o755);
+      bin = path.join(root, 'codex');
+    }
+  });
+  after(() => { fs.rmSync(root, { recursive: true, force: true }); });
+
+  it('posts only the final answer; the notes went out as thinking', async () => {
+    const posted = [];
+    const thinking = [];
+    const adapter = Object.assign(Object.create(CodexAdapter.prototype), {
+      agentEnv: { ...process.env }, workspaceModel: null, _directModel: '', _directApiKey: '', _directBaseUrl: '',
+      _codexBin: bin, _channelThreads: {}, _channelProcesses: {}, workingDir: root,
+      _buildSystemContext: () => 'system context', _log: () => {}, _saveSessions: () => {},
+      _stoppedBeforeStart: () => false, _stopRequestedDuringTurn: () => false,
+      sendThinking: async (ch, m) => { thinking.push(m); },
+      sendStatus: async () => {},
+      sendResponse: async (ch, m) => { posted.push({ kind: 'response', m }); },
+      sendError: async (ch, m) => { posted.push({ kind: 'error', m }); },
+    });
+    await adapter._handleViaSubprocess('hi', 'general');
+    assert.deepEqual(posted, [{ kind: 'response', m: '@editor Noticia devuelta.' }]);
+    assert.equal(thinking.length, 3);
+  });
+});
