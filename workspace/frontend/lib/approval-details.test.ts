@@ -25,7 +25,10 @@ Sale de: detective-web:121
 Qué falta: el texto aprobado.
 
 Completa en el Knowledge: Noticias/Finales.
-Para rechazar, escribe en la nota qué hay que corregir.`;
+Para rechazar, escribe en la nota qué hay que corregir.
+
+[ev 5828]: <https://www.hcdmza.gob.ar/a#:~:text=Diputados%20dio,unanimidad.> "Cámara de Diputados · documento"
+[ev 5844]: <https://x.ar/b(1)>`;
 
 describe('approvalDetailsMarkdown', () => {
   const md = approvalDetailsMarkdown(DETALLE);
@@ -49,10 +52,17 @@ describe('approvalDetailsMarkdown', () => {
     expect(md).toContain('**Completa en el Knowledge:** Noticias/Finales.\n\nPara rechazar, escribe');
   });
 
-  it('turns evidence marks into #ev links and leaves other brackets alone', () => {
-    expect(md).toContain('media sanción [ev 5828](#ev).');
-    expect(md).toContain('[ev 5844, 5871](#ev)');
+  it('links each evidence mark to its source from the definitions, and hides the definitions', () => {
+    expect(md).toContain('media sanción [ev 5828](<https://www.hcdmza.gob.ar/a#:~:text=Diputados%20dio,unanimidad.> "Cámara de Diputados · documento").');
+    expect(md).toContain('Ya estaba prohibido [ev 5844](<https://x.ar/b(1)>)[ev 5871](#ev).');
+    expect(md).toContain('transmitir [ev 5829](#ev).');
+    expect(md).not.toMatch(/^\[ev \d+\]:/m);
+    expect(md.endsWith('Para rechazar, escribe en la nota qué hay que corregir.')).toBe(true);
+  });
+
+  it('leaves links and other brackets alone', () => {
     expect(approvalDetailsMarkdown('see [ev 1](https://x) and [docs]')).toBe('see [ev 1](https://x) and [docs]');
+    expect(approvalDetailsMarkdown('a [ev 2]\n\n[ev 2]: <javascript:alert(1)>')).toBe('a [ev 2](#ev)\n\n[ev 2]: <javascript:alert(1)>');
   });
 
   it('opens with a section without a leading rule', () => {

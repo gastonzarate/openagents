@@ -11,20 +11,30 @@
  *     same way);
  *   - anything else: text kept as written, except that a line that is all bold
  *     ("**Qué pasó**") becomes a subheading.
- * Evidence marks such as "[ev 5828]" become `[ev 5828](#ev)` links, which the
- * reading view draws as small superscripts.
+ * Evidence marks such as "[ev 5828]" or "[ev 5844, 5871]" become one link per
+ * id, which the reading view draws as small superscripts. When the details end
+ * with definitions (`[ev 5828]: <https://…> "Author · type"`), each link opens
+ * its source; the definition lines are not shown. Without one, the link points
+ * to `#ev` and is drawn as plain text.
  */
 const LABEL = /^([A-ZÁÉÍÓÚÑ][\p{L}\p{N} ()/·.-]{0,30}):\s*(.*)$/u;
 const BOLD_LINE = /^\*\*([^*]+)\*\*$/;
-const EVIDENCE = /\[(ev [^\]\n]+)\](?![([:])/g;
+const EVIDENCE = /\[ev ([^\]\n]+)\](?![([:])/g;
+const DEFINITION = /^\[ev (\d+)\]:\s*<?(https?:\/\/[^\s<>]+)>?(?:\s+"([^"]*)")?\s*$/;
 
 export const EVIDENCE_HREF = '#ev';
 
 export function approvalDetailsMarkdown(details: string): string {
   const out: string[] = [];
+  const sources = new Map<string, { url: string; title?: string }>();
+  const lines = String(details || '').replace(/\r\n/g, '\n').split('\n').filter((raw) => {
+    const def = DEFINITION.exec(raw.trim());
+    if (def) sources.set(def[1], { url: def[2], title: def[3] || undefined });
+    return !def;
+  });
   // 'fields' before the first section; a section decides on its first line.
   let mode: 'fields' | 'text' | 'pending' = 'fields';
-  for (const raw of String(details || '').replace(/\r\n/g, '\n').split('\n')) {
+  for (const raw of lines) {
     const line = raw.trimEnd();
     if (mode === 'pending' && line.trim()) mode = LABEL.exec(line)?.[2] ? 'fields' : 'text';
     const match = LABEL.exec(line);
@@ -42,7 +52,16 @@ export function approvalDetailsMarkdown(details: string): string {
     }
   }
   return out.join('\n')
-    .replace(EVIDENCE, `[$1](${EVIDENCE_HREF})`)
+    .replace(EVIDENCE, (mark, ids: string) => {
+      const found = ids.match(/\d+/g);
+      if (!found) return mark;
+      return found.map((id) => {
+        const source = sources.get(id);
+        if (!source) return `[ev ${id}](${EVIDENCE_HREF})`;
+        const title = source.title ? ` "${source.title.replace(/"/g, ' ')}"` : '';
+        return `[ev ${id}](<${source.url}>${title})`;
+      }).join('');
+    })
     .replace(/\n{3,}/g, '\n\n')
     .replace(/^\n*---\n+/, '')
     .trim();

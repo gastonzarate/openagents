@@ -18,7 +18,8 @@ function plainText(children: ReactNode): string {
  * Article typography for long approval details (a full news story): a
  * readable line length, real spacing between paragraphs, section headings as
  * small caps labels and evidence marks ("[ev 5828]") as small superscripts
- * that keep the source visible without breaking the sentence.
+ * that keep the source visible without breaking the sentence; a mark with a
+ * source opens it in a new tab.
  */
 const components: Components = {
   h3: ({ children }) => (
@@ -32,12 +33,25 @@ const components: Components = {
   hr: () => <Separator className="my-8" />,
   strong: ({ children }) => <strong className="font-semibold text-foreground">{children}</strong>,
   blockquote: ({ children }) => <blockquote className="mb-4 border-l-2 border-border pl-4 text-muted-foreground">{children}</blockquote>,
-  a: ({ href, children }) => {
-    if (href === EVIDENCE_HREF) {
-      const marks = plainText(children).replace(/^ev\s*/, '');
+  a: ({ href, title, children }) => {
+    const text = plainText(children);
+    if (/^ev \d+$/.test(text)) {
+      const id = text.slice(3);
+      if (href === EVIDENCE_HREF || !href) {
+        return <sup className="ml-1 text-[0.7em] text-muted-foreground tabular-nums" title={text}>{id}</sup>;
+      }
+      // An evidence mark with its source: opens the page, at the quoted passage where the browser supports it.
       return (
-        <sup className="ml-0.5 text-[0.7em] text-muted-foreground tabular-nums select-text" title={`ev ${marks}`}>
-          {marks}
+        <sup className="ml-1 text-[0.7em] tabular-nums">
+          <a
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={title ? `${text} · ${title}` : text}
+            className="rounded px-0.5 text-primary/80 underline decoration-primary/30 underline-offset-2 hover:text-primary hover:decoration-primary focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
+          >
+            {id}
+          </a>
         </sup>
       );
     }
