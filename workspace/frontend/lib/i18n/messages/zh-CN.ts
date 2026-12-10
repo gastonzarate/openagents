@@ -1452,6 +1452,7 @@ export const messages: Messages = {
     sending: '提交中…',
     addNote: '添加备注',
     viewLarge: '放大查看',
+    downloadVideo: '下载视频',
     notePlaceholder: '给智能体的备注（可选）…',
     approvedBy: '{who} 已批准',
     rejectedBy: '{who} 已拒绝',

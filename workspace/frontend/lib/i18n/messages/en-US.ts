@@ -1470,6 +1470,7 @@ export const messages = {
     sending: 'Sending…',
     addNote: 'Add a note',
     viewLarge: 'View large',
+    downloadVideo: 'Download video',
     notePlaceholder: 'A note for the agent (optional)…',
     approvedBy: 'Approved by {who}',
     rejectedBy: 'Rejected by {who}',

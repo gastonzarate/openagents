@@ -4,7 +4,9 @@ import { memo, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Separator } from '@/components/ui/separator';
-import { approvalDetailsMarkdown, EVIDENCE_HREF } from '@/lib/approval-details';
+import { workspaceApi } from '@/lib/api';
+import { approvalDetailsMarkdown, EVIDENCE_HREF, workspaceVideoFileId } from '@/lib/approval-details';
+import { useT } from '@/lib/i18n';
 
 const remarkPlugins = [remarkGfm];
 
@@ -15,11 +17,34 @@ function plainText(children: ReactNode): string {
 }
 
 /**
+ * A workspace video linked from the details (the reel to approve), played in
+ * place. Spans with block display, since the link sits inside a paragraph.
+ */
+function WorkspaceVideo({ fileId }: { fileId: string }) {
+  const t = useT();
+  const url = workspaceApi.getFileUrl(fileId);
+  return (
+    <span className="my-3 block">
+      <video
+        src={url}
+        controls
+        playsInline
+        preload="metadata"
+        className="block max-h-[70vh] w-auto max-w-full rounded-md bg-black"
+      />
+      <a href={url} download target="_blank" rel="noopener noreferrer" className="mt-1.5 inline-block text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
+        {t('approvals.downloadVideo')}
+      </a>
+    </span>
+  );
+}
+
+/**
  * Article typography for long approval details (a full news story): a
  * readable line length, real spacing between paragraphs, section headings as
  * small caps labels and evidence marks ("[ev 5828]") as small superscripts
  * that keep the source visible without breaking the sentence; a mark with a
- * source opens it in a new tab.
+ * source opens it in a new tab. A link to a workspace video is played inline.
  */
 const components: Components = {
   h3: ({ children }) => (
@@ -55,6 +80,8 @@ const components: Components = {
         </sup>
       );
     }
+    const videoId = workspaceVideoFileId(href, text);
+    if (videoId) return <WorkspaceVideo fileId={videoId} />;
     return (
       <a href={href} target="_blank" rel="noopener noreferrer" className="text-primary underline underline-offset-2 hover:text-primary/80">
         {children}

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { approvalDetailsMarkdown } from './approval-details';
+import { approvalDetailsMarkdown, workspaceVideoFileId } from './approval-details';
 
 // What the Openews editor sends: the story first, then what is needed to decide.
 const DETALLE = `Bajada: La reforma alcanza a 7.212 presos.
@@ -73,5 +73,31 @@ describe('approvalDetailsMarkdown', () => {
   it('leaves plain text without labels untouched', () => {
     expect(approvalDetailsMarkdown('just a sentence\nand another')).toBe('just a sentence\nand another');
     expect(approvalDetailsMarkdown('')).toBe('');
+  });
+});
+
+describe('workspaceVideoFileId', () => {
+  const ID = '3f2a9c1e-0b7d-4e2a-9f10-6c5d4b3a2f10';
+
+  it('returns the file id of a link to a workspace video', () => {
+    expect(workspaceVideoFileId(`/v1/files/${ID}`, 'noticia-234-9x16.mp4')).toBe(ID);
+    expect(workspaceVideoFileId(`/v1/files/${ID}`, 'clip.WEBM')).toBe(ID);
+    expect(workspaceVideoFileId(`/v1/files/${ID}`, 'clip.mov')).toBe(ID);
+    expect(workspaceVideoFileId(`/v1/files/${ID}`, ' clip.m4v ')).toBe(ID);
+  });
+
+  it('ignores links that are not a workspace video', () => {
+    expect(workspaceVideoFileId(`/v1/files/${ID}`, 'nota.pdf')).toBeNull();
+    expect(workspaceVideoFileId(`/v1/files/${ID}`, 'mp4')).toBeNull();
+    expect(workspaceVideoFileId(`https://x.ar/v1/files/${ID}`, 'clip.mp4')).toBeNull();
+    expect(workspaceVideoFileId(`/v1/files/${ID}?token=x`, 'clip.mp4')).toBeNull();
+    expect(workspaceVideoFileId('/v1/files/../secret', 'clip.mp4')).toBeNull();
+    expect(workspaceVideoFileId('#ev', 'ev 5828')).toBeNull();
+    expect(workspaceVideoFileId(undefined, 'clip.mp4')).toBeNull();
+  });
+
+  it('survives approvalDetailsMarkdown as a link after the bold label', () => {
+    const md = approvalDetailsMarkdown(`Video: [noticia-234-9x16.mp4](/v1/files/${ID})`);
+    expect(md).toBe(`**Video:** [noticia-234-9x16.mp4](/v1/files/${ID})`);
   });
 });

@@ -67,3 +67,17 @@ export function approvalDetailsMarkdown(details: string): string {
     .replace(/^\n*---\n+/, '')
     .trim();
 }
+
+const WORKSPACE_FILE_HREF = /^\/v1\/files\/([A-Za-z0-9-]+)$/;
+const VIDEO_NAME = /\.(mp4|webm|mov|m4v)$/i;
+
+/**
+ * The workspace file id behind a link to a video in the details
+ * ("Video: [noticia-234-9x16.mp4](/v1/files/3f2a…)"), which the reading view
+ * plays inline; null for any other link.
+ */
+export function workspaceVideoFileId(href: string | undefined, text: string): string | null {
+  const match = WORKSPACE_FILE_HREF.exec(href || '');
+  if (!match || !VIDEO_NAME.test(text.trim())) return null;
+  return match[1];
+}
