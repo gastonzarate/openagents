@@ -7,7 +7,6 @@ import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
-import { CodeBlock, CodeBlockContent } from '@/components/ui/code-block';
 import { Item, ItemActions, ItemContent, ItemDescription, ItemFooter, ItemMedia, ItemTitle } from '@/components/ui/item';
 import { Spinner } from '@/components/ui/spinner';
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -222,16 +221,19 @@ export function ApprovalCard({
       )}
 
       {hasFooter && (
-        <ItemFooter className="flex-col items-stretch">
+        // min-w-0: a long unbreakable line in the details (a source URL) must not widen the footer past the card,
+        // which pushed the "view large" button off screen.
+        <ItemFooter className="min-w-0 flex-col items-stretch">
           {approval.details && (
             <>
               <Button variant="ghost" size="xs" className="self-end text-muted-foreground" onClick={() => setLarge(true)} data-testid="approval-view-large">
                 <Maximize2 data-icon="inline-start" />
                 {t('approvals.viewLarge')}
               </Button>
-              <CodeBlock size="sm">
-                <CodeBlockContent wrap className="max-h-48">{approval.details}</CodeBlockContent>
-              </CodeBlock>
+              {/* The same reading as the large view, smaller and scrollable: no raw markdown in monospace. */}
+              <div className="max-h-64 min-w-0 overflow-y-auto overscroll-contain rounded-lg border border-input px-3 py-2.5 dark:bg-input/30" data-testid="approval-preview">
+                <ApprovalReading details={approval.details} compact />
+              </div>
             </>
           )}
           {!isPending && approval.note && approval.resolvedBy !== 'policy' && (

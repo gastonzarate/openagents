@@ -7,6 +7,7 @@ import { Separator } from '@/components/ui/separator';
 import { workspaceApi } from '@/lib/api';
 import { approvalDetailsMarkdown, EVIDENCE_HREF, workspaceVideoFileId } from '@/lib/approval-details';
 import { useT } from '@/lib/i18n';
+import { cn } from '@/lib/utils';
 
 const remarkPlugins = [remarkGfm];
 
@@ -91,9 +92,10 @@ const components: Components = {
   code: ({ children }) => <code className="rounded bg-muted px-1 py-0.5 font-mono text-[0.9em]">{children}</code>,
 };
 
-export const ApprovalReading = memo(function ApprovalReading({ details }: { details: string }) {
+/** `compact`: the preview inside the approval card, in a smaller type. */
+export const ApprovalReading = memo(function ApprovalReading({ details, compact = false }: { details: string; compact?: boolean }) {
   return (
-    <article className="max-w-[100ch] text-[0.9375rem] text-foreground/90" data-testid="approval-reading">
+    <article className={cn('max-w-[100ch] wrap-anywhere text-foreground/90', compact ? 'text-sm' : 'text-[0.9375rem]')} data-testid="approval-reading">
       <ReactMarkdown remarkPlugins={remarkPlugins} components={components}>
         {approvalDetailsMarkdown(details)}
       </ReactMarkdown>

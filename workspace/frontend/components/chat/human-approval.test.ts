@@ -41,6 +41,14 @@ it('shows the request to Sam without giving him the owner’s decision buttons',
   expect(mocks.resolveApproval).not.toHaveBeenCalled();
 });
 
+it('previews the details as formatted reading inside the card, not raw monospace', async()=>{
+  await act(async()=>root.render(React.createElement(ChatMessage,{message})));
+  const preview=host.querySelector('[data-testid="approval-card"] [data-testid="approval-preview"]');
+  expect(preview?.querySelector('[data-testid="approval-reading"]')?.textContent).toContain('@claude-dev hey');
+  expect(host.querySelector('[data-testid="approval-card"] pre')).toBeNull();
+  expect(host.querySelector('[data-testid="approval-card"] [data-slot="item-footer"]')?.className).toContain('min-w-0');
+});
+
 it('Reply selects the exact original message instead of merely mentioning its author', async () => {
   const chat = { ...message, messageType: 'chat', content: 'Which release?', metadata: {} };
   const reply = vi.fn(), mention = vi.fn();
