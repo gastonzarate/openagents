@@ -1,0 +1,61 @@
+'use client';
+
+import { memo, type ReactNode } from 'react';
+import ReactMarkdown, { type Components } from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { Separator } from '@/components/ui/separator';
+import { approvalDetailsMarkdown, EVIDENCE_HREF } from '@/lib/approval-details';
+
+const remarkPlugins = [remarkGfm];
+
+function plainText(children: ReactNode): string {
+  if (typeof children === 'string' || typeof children === 'number') return String(children);
+  if (Array.isArray(children)) return children.map(plainText).join('');
+  return '';
+}
+
+/**
+ * Article typography for long approval details (a full news story): a
+ * readable line length, real spacing between paragraphs, section headings as
+ * small caps labels and evidence marks ("[ev 5828]") as small superscripts
+ * that keep the source visible without breaking the sentence.
+ */
+const components: Components = {
+  h3: ({ children }) => (
+    <h3 className="mt-8 mb-3 text-xs font-semibold tracking-wider text-muted-foreground uppercase first:mt-0">{children}</h3>
+  ),
+  h4: ({ children }) => <h4 className="mt-6 mb-2 text-lg font-semibold text-foreground first:mt-0">{children}</h4>,
+  p: ({ children }) => <p className="mb-4 leading-7 last:mb-0">{children}</p>,
+  ul: ({ children }) => <ul className="mb-4 ml-5 flex list-disc flex-col gap-1.5">{children}</ul>,
+  ol: ({ children }) => <ol className="mb-4 ml-5 flex list-decimal flex-col gap-1.5">{children}</ol>,
+  li: ({ children }) => <li className="pl-1 leading-7">{children}</li>,
+  hr: () => <Separator className="my-8" />,
+  strong: ({ children }) => <strong className="font-semibold text-foreground">{children}</strong>,
+  blockquote: ({ children }) => <blockquote className="mb-4 border-l-2 border-border pl-4 text-muted-foreground">{children}</blockquote>,
+  a: ({ href, children }) => {
+    if (href === EVIDENCE_HREF) {
+      const marks = plainText(children).replace(/^ev\s*/, '');
+      return (
+        <sup className="ml-0.5 text-[0.7em] text-muted-foreground tabular-nums select-text" title={`ev ${marks}`}>
+          {marks}
+        </sup>
+      );
+    }
+    return (
+      <a href={href} target="_blank" rel="noopener noreferrer" className="text-primary underline underline-offset-2 hover:text-primary/80">
+        {children}
+      </a>
+    );
+  },
+  code: ({ children }) => <code className="rounded bg-muted px-1 py-0.5 font-mono text-[0.9em]">{children}</code>,
+};
+
+export const ApprovalReading = memo(function ApprovalReading({ details }: { details: string }) {
+  return (
+    <article className="mx-auto max-w-[68ch] text-[1.0625rem] text-foreground/90" data-testid="approval-reading">
+      <ReactMarkdown remarkPlugins={remarkPlugins} components={components}>
+        {approvalDetailsMarkdown(details)}
+      </ReactMarkdown>
+    </article>
+  );
+});

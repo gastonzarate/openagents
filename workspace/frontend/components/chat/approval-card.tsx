@@ -11,8 +11,7 @@ import { CodeBlock, CodeBlockContent } from '@/components/ui/code-block';
 import { Item, ItemActions, ItemContent, ItemDescription, ItemFooter, ItemMedia, ItemTitle } from '@/components/ui/item';
 import { Spinner } from '@/components/ui/spinner';
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { MarkdownContent } from '@/components/chat/markdown-content';
-import { approvalDetailsMarkdown } from '@/lib/approval-details';
+import { ApprovalReading } from '@/components/chat/approval-reading';
 import { workspaceApi } from '@/lib/api';
 import { useWorkspace } from '@/lib/workspace-context';
 import { useTeamRoster } from '@/hooks/use-team-roster';
@@ -263,8 +262,8 @@ export function ApprovalCard({
               <DialogTitle className="text-lg leading-snug">{approval.action}</DialogTitle>
               <DialogDescription>{kindLabel} · {t('approvals.needs', { role: roleText })}</DialogDescription>
             </DialogHeader>
-            <DialogBody className="text-base leading-relaxed">
-              <MarkdownContent content={approvalDetailsMarkdown(approval.details)} agentNames={[]} />
+            <DialogBody>
+              <ApprovalReading details={approval.details} />
             </DialogBody>
             {isPending && canDecide && (
               <DialogFooter className="flex-col items-stretch gap-2 sm:flex-col">
