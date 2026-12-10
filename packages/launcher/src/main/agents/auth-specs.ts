@@ -380,6 +380,11 @@ export interface HostedLoginSpec {
   statusArgs: string[]
   loggedOutPattern?: RegExp
   loggedInPattern?: RegExp
+  /**
+   * For a status report no single pattern can read (Hermes): whether it says
+   * the agent is ready. Read with the patterns, on the same cleaned output.
+   */
+  signedIn?: (out: string) => boolean
   apiKeyEnv?: string
   // Some CLIs (Gemini) have no non-interactive `status` command — auth is an
   // interactive TUI flow that just leaves evidence on disk. When set, sign-in is
@@ -524,6 +529,25 @@ export const READY_REASON = {
   LOGIN_REQUIRED: "login_required",
 } as const
 
+/**
+ * Whether `hermes status` (ANSI and CRs already removed) describes a Hermes
+ * that can answer. Its "Provider:" line names the provider Hermes resolved,
+ * or "Auto" when none is configured. A custom endpoint keeps its key in
+ * config.yaml, which the report does not list; any other provider's key is
+ * listed under "◆ API Keys", "✓" when set. A provider with no line there is
+ * taken as configured: the report has no way to say otherwise.
+ */
+export function hermesReady(out: string): boolean {
+  if (/✓\s*logged in/i.test(out)) return true
+  const provider = /^[ \t]*Provider:[ \t]+(.+?)[ \t]*$/m.exec(out)?.[1] ?? ""
+  if (!provider || /^auto$/i.test(provider)) return false
+  if (/custom/i.test(provider)) return true
+  const keys = out.split("◆ API Keys")[1]?.split("◆")[0] ?? ""
+  const name = provider.toLowerCase()
+  const line = keys.split("\n").find((l) => l.trim().toLowerCase().startsWith(name))
+  return line ? line.includes("✓") : true
+}
+
 export const HOSTED_LOGIN_AGENTS: Record<string, HostedLoginSpec> = {
   cursor: {
     loginCommand: "cursor-agent login",
@@ -542,9 +566,14 @@ export const HOSTED_LOGIN_AGENTS: Record<string, HostedLoginSpec> = {
     // `hermes setup` is the interactive wizard; `hermes status` prints a rich
     // report where a configured auth provider reads "✓ logged in" (everything
     // unconfigured reads "✗ not logged in"), so match the positive marker.
+    // An API-key provider (DeepSeek, a custom endpoint) is no OAuth sign-in
+    // and gets no such line, so a Hermes that answered fine read "not signed
+    // in" here while the workspace said it was (agent test HM-3, 2026-12-09):
+    // hermesReady reads the rest of the report.
     loginCommand: "hermes setup",
     statusArgs: ["status"],
     loggedInPattern: /✓\s*logged in/i,
+    signedIn: hermesReady,
   },
 }
 
@@ -934,9 +963,10 @@ export const KEY_OPTIONAL_LOGIN_AGENTS = new Set<string>([
   // command inside the interactive session, so the terminal we open drops the
   // user into the CLI where they run it. Like gemini it is ALSO in
   // DUAL_LOGIN_AGENTS, which is what gives that sign-in a probe: the session
-  // file the `/login` flow writes (see codebuddy-signin.ts). The registry still
-  // marks it `unverifiable` because the core has no per-platform creds path to
-  // look at — the launcher does.
+  // file the `/login` flow writes (see codebuddy-signin.ts). Since core 0.2.243
+  // the core reads the same file (registry creds_file* + the codebuddy_session
+  // classifier, with the same region rule); the registry keeps `unverifiable`
+  // because a missing file still does not prove the CLI is signed out.
   "codebuddy",
   // Qoder CLI (international and China editions): a `qodercli login` browser
   // sign-in OR a personal access token. Both registry fields are optional

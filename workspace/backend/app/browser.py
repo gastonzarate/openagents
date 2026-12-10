@@ -431,6 +431,35 @@ class BrowserManager:
                 result = await page.evaluate(expression)
                 return {"result": result}
 
+    async def upload_files(self, tab_id: str, selector: str, files: list,
+                           frame_selector: Optional[str] = None) -> dict:
+        """Attach files to a file input in the tab without a file dialog.
+
+        `files` items are {"name", "mime_type", "data_base64"}. Cloud tabs use
+        Browser Fabric's `upload_file` tool on the tab's existing session
+        (wakes a sleeping tab, same session id); local tabs use Playwright's
+        set_input_files directly. Fires input/change events like a real pick.
+        """
+        if self._is_cloud_tab(tab_id):
+            session_id = self._get_session(tab_id)
+            args: dict = {"selector": selector, "files": files}
+            if frame_selector:
+                args["frame_selector"] = frame_selector
+            result = await self._bf_call("upload_file", args, session_id, tab_id=tab_id)
+            return result.get("result", {}) or {}
+        import base64 as _b64
+        page = self._get_page(tab_id)
+        async with self._get_lock(tab_id):
+            root = page.frame_locator(frame_selector) if frame_selector else page
+            payloads = [{
+                "name": f["name"],
+                "mimeType": f.get("mime_type") or "application/octet-stream",
+                "buffer": _b64.b64decode(f["data_base64"]),
+            } for f in files]
+            await root.locator(selector).set_input_files(payloads, timeout=10_000)
+            return {"status": "attached", "file_count": len(payloads),
+                    "total_bytes": sum(len(p["buffer"]) for p in payloads)}
+
     async def human_input(self, tab_id: str, command: dict) -> dict:
         """Forward a gesture on a scaled screenshot to the same local page."""
         page = self._get_page(tab_id)
@@ -450,12 +479,23 @@ class BrowserManager:
                 await page.mouse.wheel(command['delta_x'], command['delta_y'])
             return {'url': page.url, 'title': await page.title()}
 
-    async def screenshot(self, tab_id: str) -> bytes:
-        """Take a PNG screenshot of the tab."""
+    async def screenshot(self, tab_id: str, passive: bool = False) -> bytes:
+        """Take a PNG screenshot of the tab.
+
+        passive=True (thread thumbnails): BrowserFabric treats it as a probe —
+        it does not count as activity, and a sleeping tab returns its saved
+        preview instead of waking. Thumbnails polling every 30 s otherwise kept
+        every tab awake (2026-11-30 capacity outage).
+        """
         if self._is_cloud_tab(tab_id):
             session_id = self._get_session(tab_id)
-            result = await self._bf_call("take_screenshot", {"full_page": False}, session_id, tab_id=tab_id)
+            args = {"full_page": False}
+            if passive:
+                args["probe"] = True
+            result = await self._bf_call("take_screenshot", args, session_id, tab_id=tab_id)
             b64_data = result.get("result", {}).get("screenshot", "")
+            if not b64_data:
+                raise RuntimeError(result.get("result", {}).get("error") or "No screenshot available")
             if b64_data.startswith("data:"):
                 b64_data = b64_data.split(",", 1)[1]
             return base64.b64decode(b64_data)

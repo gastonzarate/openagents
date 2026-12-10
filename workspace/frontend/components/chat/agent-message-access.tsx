@@ -6,18 +6,23 @@ import { workspaceApi } from '@/lib/api';
 import { useWorkspace } from '@/lib/workspace-context';
 import { useConfirm } from '@/components/ui/dialogs-provider';
 import { useT } from '@/lib/i18n';
+import { useHumanNames } from '@/hooks/use-team-roster';
 import type { ChannelParticipants, WorkspaceAgent } from '@/lib/types';
 import { toast } from 'sonner';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import { THREAD_PARTICIPANTS_CHANGED } from '@/lib/thread-participants';
+import { WithTooltip } from '@/components/ui/with-tooltip';
 
 type Access = ChannelParticipants['agents'][number];
-const Context = createContext<{ data: ChannelParticipants | null; people: number; supported: boolean; agents: Access[]; request: (agent: Access) => Promise<void>; busy: string | null } | null>(null);
+const Context = createContext<{ data: ChannelParticipants | null; people: number; supported: boolean; agents: Access[]; humanNames: Record<string, string>; request: (agent: Access) => Promise<void>; busy: string | null } | null>(null);
 
 /** One participant/access refresh per conversation, shared by all message rows. */
 export function AgentMessageAccessProvider({ children }: { children: ReactNode }) {
   const { currentSessionId, currentUser, workspace, pendingApprovals } = useWorkspace();
   const confirm = useConfirm();
   const t = useT();
+  const humanNames = useHumanNames();
   const key = `${workspace?.workspaceId}:${currentUser.id}:${currentSessionId}`;
   const [state, setState] = useState<{ key: string; value: ChannelParticipants } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -57,10 +62,10 @@ export function AgentMessageAccessProvider({ children }: { children: ReactNode }
     } catch (error) { toast.error(error instanceof Error ? error.message : t('messageAgentAccess.failed')); }
     finally { pending.current = false; setBusy(null); }
   };
-  return <Context.Provider value={{ data, supported: !!data?.thread_access_requests_supported, people: data?.humans.length || 0, agents: data?.agents || [], request, busy }}>{children}</Context.Provider>;
+  return <Context.Provider value={{ data, supported: !!data?.thread_access_requests_supported, people: data?.humans.length || 0, agents: data?.agents || [], humanNames, request, busy }}>{children}</Context.Provider>;
 }
 
-export function AgentOwnershipBadge({ agent, compact = false }: { agent: WorkspaceAgent; compact?: boolean }) {
+export function AgentOwnershipBadge({ agent, compact = false, model }: { agent: WorkspaceAgent; compact?: boolean; model?: string | null }) {
   const context = useContext(Context);
   const { currentUser } = useWorkspace();
   const t = useT();
@@ -70,11 +75,14 @@ export function AgentOwnershipBadge({ agent, compact = false }: { agent: Workspa
   if (!owner) return null;
   const mine = owner.toLowerCase() === currentUser.id.toLowerCase();
   const status = mine ? t('messageAgentAccess.yours') : access?.request_access === 'yes' ? t('messageAgentAccess.shared') : access?.request_access === 'approval' ? t('messageAgentAccess.approval') : access?.request_access === 'no' ? t('messageAgentAccess.notShared') : '';
-  const label = `${access?.owner_display_name || owner}${mine ? ` (${t('threads.you')})` : ''}`;
-  return <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-[10px] text-muted-foreground" title={t('messageAgentAccess.owner', { name: label })}>
-    {!compact && <span className="max-w-44 truncate">{t('messageAgentAccess.owner', { name: label })}</span>}
-    {status && <span className="rounded bg-muted px-1.5 py-0.5">{status}</span>}
-  </span>;
+  const ownerName = access?.owner_display_name || context.humanNames[owner.toLowerCase()] ||
+    (mine && currentUser.name !== owner ? currentUser.name : null) || owner;
+  const label = `${ownerName}${mine ? ` (${t('threads.you')})` : ''}`;
+  return <WithTooltip label={t('messageAgentAccess.owner', { name: label })}><span className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
+    {!compact && !mine && <span className="max-w-44 truncate">{t('messageAgentAccess.owner', { name: label })}</span>}
+    {status && <Badge variant="secondary">{status}</Badge>}
+    {mine && model && <Badge variant="secondary" className="max-w-64 font-normal text-muted-foreground" title={model}><span className="truncate">{model}</span></Badge>}
+  </span></WithTooltip>;
 }
 
 export function AgentSharingAction({ agentName }: { agentName: string }) {
@@ -82,9 +90,12 @@ export function AgentSharingAction({ agentName }: { agentName: string }) {
   const t = useT();
   const agent = context?.agents.find(item => item.agent_name === agentName);
   if (!context || context.people < 2 || !agent?.can_request_sharing || agent.request_access !== 'no') return null;
-  return <button type="button" title={context.supported ? undefined : t('messageAgentAccess.rolloutPending')} disabled={!context.supported || !!context.busy || agent.thread_access_requested} onClick={() => void context.request(agent)} className="flex h-6 items-center gap-1 rounded px-1.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-60">
-    <UserPlus className="size-3" />{agent.thread_access_requested ? t('messageAgentAccess.requested') : t('messageAgentAccess.request')}
-  </button>;
+  const button = <Button variant="ghost" size="xs" className="text-muted-foreground" disabled={!context.supported || !!context.busy || agent.thread_access_requested} onClick={() => void context.request(agent)}>
+    <UserPlus data-icon="inline-start" />{agent.thread_access_requested ? t('messageAgentAccess.requested') : t('messageAgentAccess.request')}
+  </Button>;
+  // A disabled button gets no pointer events, so the rollout hint sits on a wrapper.
+  if (context.supported) return button;
+  return <WithTooltip label={t('messageAgentAccess.rolloutPending')}><span className="inline-flex">{button}</span></WithTooltip>;
 }
 
 

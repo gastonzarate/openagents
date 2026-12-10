@@ -26,6 +26,8 @@ function makeAdapter(overrides = {}) {
   });
   // Neutralize network/IO side effects for unit scope.
   adapter._log = () => {};
+  // The 1.x path under test, even on a machine with OpenCode 2.x installed.
+  adapter._findOpencodeV2Cli = () => null;
   return adapter;
 }
 
@@ -62,8 +64,9 @@ describe('OpenCode — version pin & install (8.1)', () => {
     assert.equal(OpenCodeAdapter._classifyVersion('1.16.9'), 'unsupported');
     assert.equal(OpenCodeAdapter._classifyVersion('1.17.0'), 'ok');
     assert.equal(OpenCodeAdapter._classifyVersion('1.17.11'), 'ok');
-    assert.equal(OpenCodeAdapter._classifyVersion('1.18.0'), 'degraded');
-    assert.equal(OpenCodeAdapter._classifyVersion('1.19.5'), 'degraded');
+    assert.equal(OpenCodeAdapter._classifyVersion('1.18.0'), 'ok');
+    assert.equal(OpenCodeAdapter._classifyVersion('1.19.6'), 'ok');
+    assert.equal(OpenCodeAdapter._classifyVersion('1.19.7'), 'degraded');
     // OpenCode 2 is a new command line (`run` has no --dir): blocked up front
     // instead of failing every message with "Unrecognized flag: --dir".
     assert.equal(OpenCodeAdapter._classifyVersion('2.0.0'), 'unsupported');
@@ -269,6 +272,97 @@ describe('OpenCode — failure classification (8.3)', () => {
     assert.equal(cls.category, 'network_error');
   });
 
+  // Daily errors dashboard, 2026-11-20: two OpenCode agents of one user failed
+  // in the same minute with "Failed to execute statement", read as "an
+  // undetermined reason". OpenCode's SQL layer says that for every failed
+  // statement and keeps the SQLite error in the cause.
+  it('names a failure of its local session database, and logs the SQLite cause', () => {
+    const stdout = JSON.stringify({
+      type: 'error',
+      error: {
+        name: 'SqlError',
+        message: 'Failed to execute statement',
+        cause: { _tag: 'LockTimeoutError', message: 'Failed to execute statement', cause: { code: 'SQLITE_BUSY', message: 'database is locked' } },
+      },
+    });
+    const cls = OpenCodeAdapter._classifyFailure({ code: 1, stdout, stderr: '' });
+    assert.equal(cls.category, 'database_error');
+    assert.match(cls.diagnostic, /cause: .*SQLITE_BUSY database is locked/);
+    assert.equal(cls.detail, 'Failed to execute statement');
+    const plain = (message) => ({ code: 1, stdout: `{"type":"error","error":{"message":${JSON.stringify(message)}}}`, stderr: '' });
+    assert.equal(OpenCodeAdapter._classifyFailure(plain('Failed to execute statement')).category, 'database_error');
+    assert.equal(OpenCodeAdapter._classifyFailure({ code: 1, stdout: '', stderr: 'Error: Unexpected error\n\nFailed query: insert into "project" ("id") values (?)' }).category, 'database_error');
+    assert.equal(OpenCodeAdapter._classifyFailure(plain('SQLiteError: attempt to write a readonly database')).category, 'database_error');
+    assert.match(OpenCodeAdapter.prototype._failureMessages().database_error, /session database/);
+  });
+
+  // Review of f3c738f10: a database named in a config error or a provider's
+  // HTTP error is not OpenCode's own store failing.
+  it('leaves a config error and an HTTP error that mention a database to their own categories', () => {
+    const configStderr = 'Error: Configuration is invalid at /home/u/.config/opencode/opencode.json\n↳ Unrecognized key: postgresqlError';
+    assert.equal(OpenCodeAdapter._classifyFailure({ code: 1, stdout: '', stderr: configStderr }).category, 'config_invalid');
+    const http = '{"type":"error","error":{"name":"APIError","message":"PostgreSQLError: permission denied for relation keys","status":401}}';
+    assert.equal(OpenCodeAdapter._classifyFailure({ code: 1, stdout: http, stderr: '' }).category, 'auth_failed');
+    const name = '{"type":"error","error":{"name":"PostgreSQLError","message":"relation does not exist"}}';
+    assert.notEqual(OpenCodeAdapter._classifyFailure({ code: 1, stdout: name, stderr: '' }).category, 'database_error');
+  });
+
+  // Review of 6b8d93b29: OpenCode's own APIError carries the HTTP status in
+  // data.statusCode (opencode-ai 1.17.11, session/message-v2.ts).
+  it('reads the HTTP status OpenCode puts in error.data.statusCode', () => {
+    const apiError = (statusCode) => JSON.stringify({
+      type: 'error',
+      error: { name: 'APIError', data: { message: `Failed query: upstream ${statusCode}`, statusCode, isRetryable: false } },
+    });
+    const cat = (code) => OpenCodeAdapter._classifyFailure({ code: 1, stdout: apiError(code), stderr: '' }).category;
+    assert.equal(cat(401), 'auth_failed');
+    assert.equal(cat(429), 'rate_limited');
+    assert.equal(cat(503), 'provider_server_error');
+    assert.equal(OpenCodeAdapter._extractErrorFromStdout(apiError(401)).status, '401');
+  });
+
+  it('keeps the migrated-database case its own category', () => {
+    const cls = OpenCodeAdapter._classifyFailure({ code: 1, stdout: '', stderr: 'Error: Database is not empty and has no session table' });
+    assert.equal(cls.category, 'shared_db_migrated');
+  });
+
+  // Field reports (core 0.2.223) that all read "failed for an undetermined
+  // reason" while the provider had said exactly why.
+  it('names a spent account, a revoked key, an oversized request and a busy provider', () => {
+    const err = (message) => ({ code: 1, stdout: `{"type":"error","error":{"message":${JSON.stringify(message)}}}`, stderr: '' });
+    assert.equal(OpenCodeAdapter._classifyFailure(err('Insufficient balance')).category, 'quota_exhausted');
+    assert.equal(OpenCodeAdapter._classifyFailure(err('Invalid or revoked API key.')).category, 'auth_failed');
+    // Daily errors dashboard, 2026-11-19: both read "an undetermined reason".
+    assert.equal(OpenCodeAdapter._classifyFailure(err('Invalid credential')).category, 'auth_failed');
+    assert.equal(OpenCodeAdapter._classifyFailure(err('This API key has expired. Create a new API key in OpenCode Console and replace it.')).category, 'auth_failed');
+    // Daily errors dashboard, 2026-11-23: a spent account refused at 403 read
+    // as rejected credentials.
+    assert.equal(OpenCodeAdapter._classifyFailure(err('Forbidden: Insufficient account balance')).category, 'quota_exhausted');
+    assert.equal(OpenCodeAdapter._classifyFailure(err('403 Insufficient user quota, remaining quota: $-0.000054')).category, 'quota_exhausted');
+    // Daily errors dashboard, 2026-12-01: Volcengine Ark's overdue account,
+    // with and without its 403, read as an undetermined reason.
+    assert.equal(OpenCodeAdapter._classifyFailure(err('The request failed because your account has an overdue balance. Request id: abc')).category, 'quota_exhausted');
+    assert.equal(OpenCodeAdapter._classifyFailure(err('403 AccountOverdueError: The request failed because your account has an overdue balance.')).category, 'quota_exhausted');
+    assert.equal(OpenCodeAdapter._classifyFailure(err('Forbidden')).category, 'auth_failed');
+    assert.equal(OpenCodeAdapter._classifyFailure({ code: 1, stdout: '', stderr: '401 Unauthorized\nlog: /srv/billing-service/opencode.log' }).category, 'auth_failed');
+    assert.equal(OpenCodeAdapter._classifyFailure(err("429 RESOURCE_EXHAUSTED: Quota exceeded for quota metric 'requests per minute'")).category, 'rate_limited');
+    // A plan's allowance, quoted with no status code in the run's error.
+    assert.equal(OpenCodeAdapter._classifyFailure(err('Your Pass allowance for this period is used up, and your account is set not to overdraw.')).category, 'quota_exhausted');
+    assert.equal(OpenCodeAdapter._classifyFailure(err('Bad Request: Failed to buffer the request body: length limit exceeded')).category, 'request_too_large');
+    assert.equal(OpenCodeAdapter._classifyFailure(err('Hệ thống đang bận, vui lòng thử lại sau ít phút.')).category, 'provider_server_error');
+    const messages = OpenCodeAdapter.prototype._failureMessages();
+    assert.match(messages.quota_exhausted, /balance or credit/);
+    assert.match(messages.request_too_large, /too large/);
+  });
+
+  // Field report (core 0.2.226): the shared opencode.db had been migrated by
+  // OpenCode 2.x, and the 1.x CLI died on it before every message.
+  it('names a shared database a newer OpenCode converted', () => {
+    const cls = OpenCodeAdapter._classifyFailure({ code: 1, stdout: '', stderr: 'Error: Unexpected error\n\nDatabase is not empty and has no session table' });
+    assert.equal(cls.category, 'shared_db_migrated');
+    assert.match(OpenCodeAdapter.prototype._failureMessages().shared_db_migrated, /OPENCODE_DB/);
+  });
+
   it('code=1 + 429 → rate_limited', () => {
     const cls = OpenCodeAdapter._classifyFailure({ code: 1, stdout: '{"type":"error","error":{"message":"rate limit exceeded","status":429}}', stderr: '' });
     assert.equal(cls.category, 'rate_limited');
@@ -336,6 +430,132 @@ describe('OpenCode — failure classification (8.3)', () => {
 // ---------------------------------------------------------------------------
 // 8.4 text & tool event handling
 // ---------------------------------------------------------------------------
+
+// What opencode-ai 1.17.11 prints for a config file it refuses, verbatim
+// (colour codes and all — it colours its errors into a pipe too). The hosted
+// agent behind the 2026-11-07 report failed every message on the first shape
+// and was told "OpenCode failed for an undetermined reason".
+const CONFIG_SCHEMA_STDERR = '\x1b[91m\x1b[1mError: \x1b[0mConfiguration is invalid at /workspace/.opencode/opencode.json\n'
+  + '↳ Expected { readonly "type": "local", ... } | { readonly "type": "remote", ... }, got {"url":"https://upsy.ai/connect"} mcp.upsy\n'
+  + '↳ Missing key mcp.upsy.enabled\n';
+const CONFIG_JSON_STDERR = '\x1b[91m\x1b[1mError: \x1b[0mConfig file at /workspace/.opencode/opencode.json is not valid JSON(C): \n'
+  + '--- JSONC Input ---\n{"provider": {,}\n\n--- Errors ---\nValueExpected at line 1, column 15\n'
+  + '   Line 1: {"provider": {,}\n                        ^\nCloseBraceExpected at line 2, column 1\n--- End ---\n';
+
+describe('OpenCode — failures the daily errors dashboard showed as undetermined (2026-11-25)', () => {
+  it('reads a trial credit that cannot cover the request as spent', () => {
+    const cls = OpenCodeAdapter._classifyFailure({
+      code: 1, signal: null, stdout: '', stderr: '',
+      stdoutErr: { name: 'UnknownError', message: "Your CodeRouter free trial's $5.00 usage credit can't cover this request: it needs about $0.76 and $0.45 is left" },
+    });
+    assert.equal(cls.category, 'quota_exhausted');
+  });
+
+  it('reads a relay cutting the stream off as a provider failure, not an unreachable one', () => {
+    const cls = OpenCodeAdapter._classifyFailure({
+      code: 1, signal: null, stdout: '', stderr: '',
+      stdoutErr: { name: 'UnknownError', message: '"Upstream response stream was interrupted"' },
+    });
+    assert.equal(cls.category, 'provider_server_error');
+  });
+
+  it('reads "Upstream HTTP/2 stream failed" the same way', () => {
+    const cls = OpenCodeAdapter._classifyFailure({
+      code: 1, signal: null, stdout: '', stderr: '',
+      stdoutErr: { name: 'UnknownError', message: '"Upstream HTTP/2 stream failed"' },
+    });
+    assert.equal(cls.category, 'provider_server_error');
+  });
+});
+
+describe('OpenCode — a tool call the model sent without a name', () => {
+  // Daily errors dashboard, 2026-11-18: six runs in a row on GLM / DeepSeek
+  // models, each reported as "an undetermined reason".
+  it('says the model sent it, not that the reason is unknown', () => {
+    const cls = OpenCodeAdapter._classifyFailure({
+      code: 1, signal: null, stdout: '', stderr: '',
+      stdoutErr: { name: 'UnknownError', message: "Expected 'function.name' to be a string." },
+    });
+    assert.equal(cls.category, 'malformed_tool_call');
+    assert.equal(cls.detail, "Expected 'function.name' to be a string.");
+  });
+
+  it('reports a refused key over a nameless tool call earlier in the output', () => {
+    const cls = OpenCodeAdapter._classifyFailure({
+      code: 1, signal: null, stdout: '', stderr: "WARN retrying: Expected 'function.name' to be a string.",
+      stdoutErr: { name: 'APIError', status: 401, message: 'Unauthorized' },
+    });
+    assert.equal(cls.category, 'auth_failed');
+  });
+
+  it('still reads a refused key as a refused key', () => {
+    const cls = OpenCodeAdapter._classifyFailure({
+      code: 1, signal: null, stdout: '', stderr: '', stdoutErr: { name: 'APIError', status: 401, message: 'Unauthorized' },
+    });
+    assert.equal(cls.category, 'auth_failed');
+  });
+});
+
+describe('OpenCode — an invalid config file', () => {
+  it('names the file and what is wrong with it, not "an undetermined reason"', () => {
+    const cls = OpenCodeAdapter._classifyFailure({ code: 1, signal: null, stdout: '', stderr: CONFIG_SCHEMA_STDERR });
+    assert.equal(cls.category, 'config_invalid');
+    assert.equal(cls.detail,
+      'Configuration is invalid at /workspace/.opencode/opencode.json: '
+      + 'Expected { readonly "type": "local", ... } | { readonly "type": "remote", ... }, got {"url":"https://upsy.ai/connect"} mcp.upsy; '
+      + 'Missing key mcp.upsy.enabled');
+  });
+
+  it('reads a file that is not JSON the same way, keeping only the parser\'s reasons', () => {
+    const cls = OpenCodeAdapter._classifyFailure({ code: 1, signal: null, stdout: '', stderr: CONFIG_JSON_STDERR });
+    assert.equal(cls.category, 'config_invalid');
+    assert.equal(cls.detail,
+      'Config file at /workspace/.opencode/opencode.json is not valid JSON(C): '
+      + 'ValueExpected at line 1, column 15; CloseBraceExpected at line 2, column 1');
+  });
+
+  it('needs OpenCode\'s own error line, not the phrase quoted in other output', () => {
+    const stderr = 'INFO tool output: the docs say "Configuration is invalid at <path>" means a typo\nError: 401 Unauthorized\n';
+    assert.notEqual(OpenCodeAdapter._classifyFailure({ code: 1, stdout: '', stderr }).category, 'config_invalid');
+  });
+
+  it('is not mistaken for a model or key problem by what the reason says', () => {
+    const stderr = '\x1b[91m\x1b[1mError: \x1b[0mConfiguration is invalid at /p/opencode.json\n↳ Unrecognized key: model_not_found 401\n';
+    assert.equal(OpenCodeAdapter._classifyFailure({ code: 1, stdout: '', stderr }).category, 'config_invalid');
+  });
+
+  it('keeps the reason that a long path pushed past the old 200-character cut', () => {
+    const deep = `/home/someone/${'very-long-directory-name/'.repeat(8)}.opencode/opencode.json`;
+    const stderr = `\x1b[91m\x1b[1mError: \x1b[0mConfiguration is invalid at ${deep}\n↳ Unrecognized key: modle\n`;
+    const cls = OpenCodeAdapter._classifyFailure({ code: 1, stdout: '', stderr });
+    assert.ok(cls.detail.endsWith('Unrecognized key: modle'), cls.detail);
+  });
+
+  it('tells the channel to fix the file, and quotes it without terminal colour codes', async () => {
+    const cls = OpenCodeAdapter._classifyFailure({ code: 1, stdout: '', stderr: CONFIG_SCHEMA_STDERR });
+    const adapter = makeAdapter();
+    let content = null;
+    adapter.client = { sendMessage: async (_w, _c, _t, c) => { content = c; } };
+    await adapter._sendClassifiedError('thread', cls.category, cls.detail);
+    assert.match(content, /OpenCode couldn't run\*\* — OpenCode would not start because one of its config files is invalid/);
+    assert.match(content, /correct or remove that entry, then retry/);
+    assert.match(content, /> Configuration is invalid at \/workspace\/\.opencode\/opencode\.json: Expected/);
+    assert.doesNotMatch(content, /\x1b|\[91m|\[0m/);
+  });
+
+  it('strips colour codes from any quoted stderr, not just config errors', () => {
+    const cls = OpenCodeAdapter._classifyFailure({ code: 1, stdout: '', stderr: '\x1b[91m\x1b[1mError: \x1b[0mSomething unexpected broke' });
+    assert.equal(cls.category, 'unknown_error');
+    assert.equal(cls.detail, 'Error: Something unexpected broke');
+    assert.doesNotMatch(cls.diagnostic, /\x1b/);
+  });
+
+  it('has nothing to say about stderr that is not a config refusal', () => {
+    assert.equal(OpenCodeAdapter._configError('Error: connect ECONNREFUSED 127.0.0.1:443'), null);
+    assert.equal(OpenCodeAdapter._configError(''), null);
+    assert.equal(OpenCodeAdapter._configError(undefined), null);
+  });
+});
 
 describe('OpenCode — text/tool events (8.4)', () => {
   async function runEvents(events) {
@@ -413,6 +633,70 @@ describe('OpenCode — message routing (8.5)', () => {
     assert.equal(responses.length, 0);
     assert.equal(sent.length, 1);
     assert.equal(sent[0].category, 'auth_failed');
+  });
+
+  describe('a shared database converted by OpenCode 2.x', () => {
+    const migrated = (adapter) => adapter._failure('shared_db_migrated', 'Database is not empty and has no session table', '');
+    function withHome(fn) {
+      return async () => {
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-db-'));
+        const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+        process.env.HOME = home; process.env.USERPROFILE = home;
+        try { await fn(home); } finally {
+          for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+          fs.rmSync(home, { recursive: true, force: true });
+        }
+      };
+    }
+    function routed(adapter, outcomes) {
+      const seen = { envs: [], statuses: [], errors: [], responses: [] };
+      adapter._autoTitleChannel = async () => {};
+      adapter._saveSessions = () => {};
+      adapter.sendStatus = async (_c, m) => seen.statuses.push(m);
+      adapter.sendResponse = async (_c, m) => seen.responses.push(m);
+      adapter._sendClassifiedError = async (_c, category) => seen.errors.push(category);
+      adapter._runOpencode = async () => {
+        seen.envs.push(adapter._spawnEnv('thread').OPENCODE_DB);
+        const next = outcomes.shift();
+        if (next === 'migrated') throw migrated(adapter);
+        return next;
+      };
+      return seen;
+    }
+
+    it('moves to a database of its own, drops the old sessions and retries once', withHome(async (home) => {
+      const adapter = makeAdapter({ agentEnv: {} });
+      adapter._channelSessions = { thread: 'ses_old' };
+      const seen = routed(adapter, ['migrated', 'answer']);
+      await adapter._handleMessage({ content: 'hi', sessionId: 'thread', senderName: 'human:user' });
+      const own = path.join(home, '.openagents', 'opencode', 'opencode.db');
+      assert.deepEqual(seen.envs, [undefined, own]);
+      assert.ok(fs.existsSync(own));
+      assert.deepEqual(adapter._channelSessions, {});
+      assert.deepEqual(seen.responses, ['answer']);
+      assert.equal(seen.errors.length, 0);
+      assert.match(seen.statuses.join('\n'), /uses one of its own/);
+    }));
+
+    it('reports it when the run already had a database of its own', withHome(async (home) => {
+      const own = path.join(home, '.openagents', 'opencode', 'opencode.db');
+      fs.mkdirSync(path.dirname(own), { recursive: true });
+      fs.writeFileSync(own, '');
+      const adapter = makeAdapter({ agentEnv: {} });
+      const seen = routed(adapter, ['migrated', 'answer']);
+      await adapter._handleMessage({ content: 'hi', sessionId: 'thread', senderName: 'human:user' });
+      assert.deepEqual(seen.envs, [own]);
+      assert.deepEqual(seen.errors, ['shared_db_migrated']);
+    }));
+
+    it('leaves an OPENCODE_DB the user set alone', withHome(async (home) => {
+      const adapter = makeAdapter({ agentEnv: { OPENCODE_DB: '/x/mine.db' } });
+      const seen = routed(adapter, ['migrated', 'answer']);
+      await adapter._handleMessage({ content: 'hi', sessionId: 'thread', senderName: 'human:user' });
+      assert.deepEqual(seen.envs, ['/x/mine.db']);
+      assert.deepEqual(seen.errors, ['shared_db_migrated']);
+      assert.ok(!fs.existsSync(path.join(home, '.openagents', 'opencode', 'opencode.db')));
+    }));
   });
 
   it('classifies a raw spawn ENOENT as cli_not_found', () => {

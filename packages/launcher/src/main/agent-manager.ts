@@ -1334,7 +1334,7 @@ export class AgentManager extends EventEmitter {
     // "No API key provided". testLLMConnection covers every provider and works
     // even before the core is installed. A blank base URL is the agent's own
     // default endpoint, as when it runs — not OpenAI's.
-    return testLLMConnection(agentType ? withDefaultBase(agentType, env) : env)
+    return testLLMConnection(agentType ? withDefaultBase(agentType, env) : env, agentType)
   }
 
   /** Keys on this machine this agent's form can take — see credential-import. */
@@ -1706,6 +1706,13 @@ export class AgentManager extends EventEmitter {
         `WORKSPACE_NOT_REGISTERED: '${ref}' is paired but has no local entry — re-pair this device`,
       )
 
+    const config = this._connector!.config as {
+      getAgent?: (name: string) => { network?: string; node_id?: string } | undefined
+      updateAgent: (name: string, updates: Record<string, unknown>) => void
+    }
+    const binding = config.getAgent?.(agentName)
+    const slug = (known.slug || known.id) as string
+    if (binding?.network === slug && (!chosenConnection || binding.node_id === chosenConnection.node_id)) return { success: true }
     const connectWorkspace = this._connector!.connectWorkspace as (
       name: string,
       slug: string,
@@ -1713,10 +1720,10 @@ export class AgentManager extends EventEmitter {
     connectWorkspace.call(
       this._connector,
       agentName,
-      (known.slug || known.id) as string,
+      slug,
     )
-    const config = this._connector!.config as { updateAgent: (name: string, updates: Record<string, unknown>) => void }
     if (chosenConnection) config.updateAgent(agentName, { node_id: chosenConnection.node_id })
+    this._agentsCache = { value: [], at: 0 }
     this.signalReload()
     return { success: true }
   }
@@ -2893,7 +2900,9 @@ export class AgentManager extends EventEmitter {
     if (!Object.keys(agentEnv).length) return core
     try {
       const withAgents = healthCheck.call(this._connector, type, { agentEnv }) as { ready?: boolean } | null
-      return withAgents?.ready ? withAgents : core
+      // Ready on an agent's own key, which a new agent does not get: the add
+      // form reads `typeReady` so it does not offer the type as ready.
+      return withAgents?.ready ? { ...withAgents, typeReady: false } : core
     } catch {
       return core
     }

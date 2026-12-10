@@ -16,6 +16,7 @@
  */
 
 const os = require('os');
+const { stripVTControlCharacters } = require('node:util');
 // spawn() here is the WSL bridge from ./wsl: same signature as
 // child_process.spawn, and a straight pass-through unless the resolved CLI
 // lives on the other side of the Windows/WSL boundary.
@@ -147,11 +148,47 @@ function parseKiroModels(text) {
 }
 
 /**
+ * Pi --list-models prints the configured providers' catalog as a table, not a
+ * per-model subscription entitlement check. Qualify ids so identical model
+ * names on different signed-in providers remain selectable without ambiguity.
+ */
+function parsePiModels(text, env = {}) {
+  const selectedProvider = String(env.PI_PROVIDER || '').trim().toLowerCase();
+  const seen = new Map();
+  let inTable = false;
+  for (const raw of stripVTControlCharacters(String(text || '')).split(/\r?\n/)) {
+    const fields = raw.trim().split(/\s+/);
+    if (fields.join(' ') === 'provider model context max-out thinking images') {
+      inTable = true;
+      continue;
+    }
+    if (!inTable || fields.length !== 6 ||
+        !/^\d+(?:\.\d+)?[KM]?$/i.test(fields[2]) ||
+        !/^\d+(?:\.\d+)?[KM]?$/i.test(fields[3]) ||
+        !/^(yes|no)$/.test(fields[4]) || !/^(yes|no)$/.test(fields[5])) continue;
+    const [provider, model] = fields;
+    if (!/^[\w.-]+$/.test(provider) || !cleanId(model)) continue;
+    if (selectedProvider && provider.toLowerCase() !== selectedProvider) continue;
+    const id = cleanId(`${provider}/${model}`);
+    if (!id || seen.has(id)) continue;
+    seen.set(id, { id, label: cleanLabel(`${model} (${provider})`, id) });
+    if (seen.size >= MAX_MODELS) break;
+  }
+  return [...seen.values()];
+}
+
+/**
  * How each CLI is asked. Claude Code has no command for it; its SDK control
  * protocol does, and a run that is sent the request and then end-of-input
  * answers and exits without a prompt ever reaching a model.
  */
 const LISTERS = {
+  pi: {
+    args: ['--no-approve', '--no-extensions', '--no-skills', '--list-models'],
+    parse: parsePiModels,
+    timeoutMs: 30_000,
+    env: { PI_SKIP_VERSION_CHECK: '1', NO_COLOR: '1' },
+  },
   codex: {
     args: ['debug', 'models'],
     parse: parseCodexModels,
@@ -308,9 +345,45 @@ async function listCliModels(connector, type, opts = {}) {
   });
   // A run killed for taking too long may still have answered: Claude Code
   // replies before it finishes starting up.
-  const models = lister.parse(res.stdout);
+  const models = lister.parse(res.stdout, agentEnv);
   if (models.length) return { type, ok: true, models };
   return fail(res.error || 'The CLI listed no models.');
 }
 
-module.exports = { listCliModels, supportsCliModels, cliModelsWithKey, parseCodexModels, parseClaudeModels, parseQoderModels, parseKiroModels };
+/**
+ * A ChatGPT sign-in refusing the model Codex ran on:
+ * "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT
+ * account." Returns that model, or null.
+ *
+ * With no model chosen, Codex runs its own default (or the user's
+ * ~/.codex/config.toml one), and that is often a model the account's plan
+ * does not include. The account's own list does not offer it.
+ */
+function codexPlanRefusedModel(text) {
+  const m = String(text || '').match(/The '([^']{1,128})' model is not supported when using Codex with a ChatGPT account/i);
+  return m ? m[1] : null;
+}
+
+/**
+ * The models Codex lists for the account it is signed in to, in its picker's
+ * order (`codex debug models`, see parseCodexModels). [] when it will not say.
+ * `binary` is the Codex CLI the agent runs; `env` the env it runs it on.
+ */
+async function codexAccountModels(binary, env, { timeoutMs, spawnImpl } = {}) {
+  if (!binary) return [];
+  const lister = LISTERS.codex;
+  const res = await runCli(binary, lister.args, { env, timeoutMs: timeoutMs || lister.timeoutMs, spawnImpl });
+  return lister.parse(res.stdout);
+}
+
+/**
+ * The model to run instead of one a ChatGPT plan refused: the first the
+ * account itself lists that is not the refused one. null when there is none.
+ */
+async function codexPlanFallback(binary, env, refused, opts = {}) {
+  const models = await codexAccountModels(binary, env, opts);
+  const pick = models.find((m) => m.id !== refused);
+  return pick ? pick.id : null;
+}
+
+module.exports = { codexPlanRefusedModel, codexAccountModels, codexPlanFallback, listCliModels, supportsCliModels, cliModelsWithKey, parseCodexModels, parseClaudeModels, parseQoderModels, parsePiModels, parseKiroModels };

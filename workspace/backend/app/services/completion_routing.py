@@ -75,7 +75,9 @@ def message_data(event, limit=12000):
 
 
 async def decide(context):
-    from app.mods.workspace_mod import _get_llm_client, _get_router_model, _get_router_api_key
+    from app.mods.workspace_mod import (
+        _anthropic_text, _get_llm_client, _get_router_model, _get_router_api_key,
+    )
     dedicated = bool(config.MESSAGE_ROUTER_MODEL)
     if not config.ROUTER_LLM_ENABLED or not (
             (dedicated and config.MESSAGE_ROUTER_API_KEY) or _get_router_api_key()):
@@ -94,7 +96,7 @@ async def decide(context):
             raw = response.choices[0].message.content
         else:
             response = await asyncio.to_thread(client.messages.create, **args, timeout=15)
-            raw = response.content[0].text
+            raw = _anthropic_text(response)
         result = json.loads(raw)
         if not isinstance(result, dict) or result.get('action') not in ('next', 'ask', 'wait', 'stop'):
             raise ValueError('invalid decision')
@@ -152,10 +154,9 @@ async def completion_targets(db, workspace, channel, event):
     db.execute(select(Channel).where(Channel.id == channel.id).with_for_update()).scalar_one()
     if _agent_chat_stopped(db, workspace, channel):
         return []
-    trigger = db.execute(select(EventRecord).where(
-        EventRecord.network_id == workspace.id, EventRecord.target == event.target,
-        EventRecord.type == 'workspace.message.posted', EventRecord.id == meta['in_reply_to'],
-    )).scalar_one_or_none()
+    from app.services.event_lookup import event_by_id
+    trigger = event_by_id(db, meta['in_reply_to'], workspace.id,
+                          type='workspace.message.posted', target=event.target)
     sender = event.source.removeprefix('openagents:')
     if not trigger or sender not in ((trigger.metadata_ or {}).get('target_agents') or []):
         return []

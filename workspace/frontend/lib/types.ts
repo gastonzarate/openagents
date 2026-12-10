@@ -1,3 +1,4 @@
+
 export interface Workspace {
   /** Workspace-wide setup state; absent until a compatible backend responds. */
   needsFirstDevice?: boolean;
@@ -86,6 +87,11 @@ export interface NodeProbe {
   /** null: the sign-in could not be checked ahead of a real run (not a failure). */
   ok: boolean | null;
   at: string;
+  /** A failure only: when it began. Tests that keep finding the same failure
+   * keep this and move `at`. Absent from devices too old to report it. */
+  since?: string | null;
+  /** A failure only: how many tests in a row have found it. */
+  failures?: number | null;
   code?: string | null;
   method?: string | null;
   message?: string | null;
@@ -98,7 +104,24 @@ export interface NodeProbe {
 export interface NodeRuntime {
   type: string;
   installed: boolean;
+  /** Ready on the device's own setup or, failing that, on one of its agents'
+   * own keys: says the type works here, not that a new agent will. */
   ready: boolean;
+  /** Ready without any agent's own key: the device's key for the type, its
+   * environment or the CLI's sign-in, i.e. what a new agent, or one with no
+   * key of its own, runs on. Absent from devices too old to report it. */
+  typeReady?: boolean;
+  /** The CLI is signed in on the device, keys aside: what an agent on "the
+   * account signed in on the device" runs on. Null for a type with no
+   * sign-in; absent from devices too old to report it. */
+  signedIn?: boolean | null;
+  /** The device is checking, with a real request, that a sign-in found on
+   * disk still works (an expired one is still a file). Until it answers the
+   * sign-in is not trusted. Absent from devices too old to check. */
+  signInChecking?: boolean;
+  /** How the type authenticates on the device: `subscription` is the CLI's
+   * sign-in, but a type with a key as well reads `api_key`. */
+  auth?: { mode: 'subscription' | 'api_key' | 'none'; keyMasked: string | null } | null;
   version: string | null;
   reason: string | null;
   message: string | null;
@@ -112,6 +135,10 @@ export interface NodeRuntime {
    * codex`). Absent from launchers too old to have `agn login`, and for types
    * with no sign-in of their own. */
   loginCommand?: string | null;
+  /** The device can relay its native CLI's browser sign-in. Missing on older connectors. */
+  browserLogin?: boolean;
+  /** Accounts the browser sign-in offers, for an agent with a choice (OpenCode: chatgpt, copilot). */
+  browserLoginMethods?: string[];
   probe?: NodeProbe | null;
 }
 
@@ -121,6 +148,8 @@ export interface WorkspaceNode {
   name: string;
   hostname: string | null;
   deviceType: string;
+  /** Who paired it (lowercased email); only they can import its sessions. */
+  ownerEmail?: string | null;
   os: string | null;
   launcherVersion: string | null;
   status: string;
@@ -139,6 +168,9 @@ export interface NodeCommand {
   status: 'pending' | 'running' | 'done' | 'error';
   result: { ok: boolean; message: string | null; data?: unknown } | null;
   agentName: string | null;
+  agentType?: string | null;
+  /** create_agent only: what it was submitted with, minus keys and endpoints. */
+  draft?: { name: string; type: string; workingDir?: string; model?: string; codexWireApi?: 'responses' | 'chat' };
   createdAt: string | null;
   finishedAt: string | null;
 }
@@ -199,6 +231,12 @@ export interface SkillStatusEntry {
   updated_at?: number;
   path?: string;
   error?: string;
+  /** Older launchers: only SKILL.md was fetched, bundled files missing. */
+  partial?: boolean;
+  /** Partial install of a skill that requires its bundled files: not usable. */
+  incomplete?: boolean;
+  /** Failed reinstall that left the previous install in place. */
+  kept_previous?: boolean;
 }
 
 export interface SkillCatalogEntry {
@@ -360,15 +398,12 @@ export interface WorkspaceCollaborator {
   addedAt: string | null;
 }
 
-export interface WorkspaceInvitation {
-  invitationId: string;
-  workspaceId: string;
-  targetAgentName: string;
-  inviteToken: string;
-  workspaceName?: string;
-  status: 'pending' | 'accepted' | 'rejected' | 'expired';
-  createdAt: string;
-  expiresAt: string;
+export interface WorkspaceFileStorage {
+  usedBytes: number;
+  activeBytes: number;
+  trashBytes: number;
+  /** Null when the server has no workspace storage quota. */
+  limitBytes: number | null;
 }
 
 export interface WorkspaceFile {
@@ -458,6 +493,9 @@ export interface BrowserTabActivity {
   action: string;
   actor: string;
   at: string;
+  /** Thread or DM the action was explicitly made for, verified by the backend.
+   * Absent for unattributed (legacy) calls, which never open a preview on their own. */
+  channel?: string | null;
 }
 
 export interface BrowserTab {
@@ -570,6 +608,7 @@ export interface TimerItem {
  * Schedule is either/or: `interval_minutes`, or `hour`/`minute`/`days`.
  */
 export interface RoutineDraft {
+  source_channel?: string;
   name: string;
   message: string;
   source: string;
@@ -580,7 +619,17 @@ export interface RoutineDraft {
   conversation_history?: string;
 }
 
+export interface RoutineRun {
+  id: string;
+  started_at: number;
+  status: 'waiting' | 'responded' | 'failed' | 'unanswered';
+  summary: string | null;
+  channel_name: string;
+}
+
 export interface RoutineItem {
+  sourceChannelName?: string | null;
+  latestRun?: RoutineRun | null;
   id: string;
   name: string;
   message: string;
@@ -823,7 +872,11 @@ export interface AgentCatalogDetail extends AgentCatalogEntry {
    */
   provider_locked?: boolean | null;
   /** Readiness metadata; login_command is the CLI sign-in to run on the device. */
-  check_ready?: { login_command?: string } | null;
+  check_ready?: {
+    login_command?: string;
+    /** Models that need no key or sign-in at all (OpenCode Zen's `opencode/…`). */
+    keyless_model_prefixes?: string[];
+  } | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -886,12 +939,77 @@ export interface HostedAgentProvider {
   url: string;
 }
 
+/** One of the signed-in user's Acenta agents, as seen from this workspace. */
+export interface AcentaAgent {
+  id: string;
+  name: string;
+  agentName: string;
+  state: string;
+  tier: string | null;
+  url: string;
+  /** Acenta's launch page while the agent waits for sign-in or payment. */
+  launchUrl: string | null;
+  inThisWorkspace: boolean;
+  workspaces: number;
+  workspaceLimit: number;
+}
+
+export interface AcentaAccount {
+  /** False until the user has an Acenta account (same OpenAgents sign-in or email). */
+  hasAccount: boolean;
+  agents: AcentaAgent[];
+  agentLimit: number;
+}
+
+/** How one Acenta agent is paid for. */
+export interface AcentaAgentUsage {
+  id: string;
+  /** included: no charge for this account; usage: from the balance; pass: monthly pass; subscription: monthly card plan. */
+  mode: 'included' | 'usage' | 'pass' | 'subscription';
+  tier: string | null;
+  status: string | null;
+  spentThisMonthCents: number;
+  /** When a monthly pass ends. */
+  renewalAt: string | null;
+}
+
+/** The signed-in user's Acenta balance and this month's spend. */
+export interface AcentaUsage {
+  hasAccount: boolean;
+  billingEnabled: boolean;
+  balanceEnabled: boolean;
+  balanceCents: number;
+  spentThisMonthCents: number;
+  autoTopup: boolean;
+  agents: AcentaAgentUsage[];
+  /** Acenta's dashboard, where the balance is topped up and plans are changed. */
+  manageUrl: string | null;
+  /** A time-limited Acenta offer (e.g. Black Friday) while it runs. */
+  offer?: AcentaOffer | null;
+}
+
+/** A time-limited Acenta offer for new customers' first monthly agent. */
+export interface AcentaOffer {
+  name: string;
+  percentOff: number;
+  months: number;
+  tiers: string[] | null;
+  endsAt: string;
+  /** False once this user has had a monthly agent (the offer is for new customers). */
+  eligible: boolean;
+  url: string | null;
+  monthlyPrices?: Record<string, { price_cents: number; offer_cents: number }>;
+}
+
 /** An agent whose runtime a provider hosts; it joins like any other agent. */
 export interface HostedAgent {
   agentName: string;
   displayName: string;
   provider: string;
-  status: 'launching' | 'setup' | 'active' | 'terminating';
+  status: 'launching' | 'setup' | 'active' | 'terminating' | 'linked' | 'starting' | 'attention' | 'offline';
+  /** Added here from the owner's Acenta account; removing only disconnects it. */
+  linked?: boolean;
+  externalId?: string | null;
   /** Acenta launch page (sign-in and payment) while status is "setup". */
   setupUrl: string | null;
   /** From the agent's own heartbeats. */
@@ -1124,6 +1242,7 @@ export function networkChannelToSession(ch: NetworkChannel, workspaceId: string)
     unreadCount: ch.unread_count,
     readAt: ch.read_at,
     completionAt: ch.completion_at,
+    forkedFrom: ch.forked_from ?? null,
     ...collabChannelFields(ch),  // v1.1 M1: thread visibility / director
     ...accessChannelFields(ch),  // v1.1 permission model: owner / participants-can-invite
   };
@@ -1147,9 +1266,6 @@ export interface ChannelBrief {
   canEdit: boolean;
 }
 
-export type ChannelBriefPatch = Partial<
-  Pick<ChannelBrief, 'objective' | 'owner' | 'latestResult' | 'nextStep' | 'openQuestions'>
->;
 // ── v1.1 M1/M2 — ownership, visibility, sharing ──────────────────────────────
 // Roadmap v1.1 "mixed human–agent collaboration". The wire shapes below extend
 // the existing discover/session/agent records by interface merging so the
@@ -1369,6 +1485,45 @@ export interface GroupDeleteImpact {
 export type ResourceKind = 'service' | 'channel' | 'agent' | 'file' | 'knowledge' | 'browser_context';
 export type GrantRight = 'read' | 'act' | 'share';
 
+/** GET/POST/DELETE /v1/files/{id}/public-link — an "anyone with the link"
+ *  view link. `token` is only returned to people who can manage the file. */
+/** What a public link can point at: a workspace file (web projects too) or
+ *  a knowledge document. */
+export type PublicShareKind = 'file' | 'knowledge';
+
+/** GET /v1/public-shares */
+export interface PublicShareState {
+  link: {
+    active: true;
+    created_at: string | null;
+    /** When the copy the link serves was taken. */
+    snapshot_at: string | null;
+    expires_at: string | null;
+    token?: string;
+    url?: string;
+    created_by?: string;
+  } | null;
+  can_manage: boolean;
+}
+
+/** GET /v1/public/shares/{token} — no auth. */
+export interface PublicShareInfo {
+  kind: PublicShareKind;
+  title: string;
+  filename: string;
+  content_type: string;
+  size: number;
+  /** When the copy was taken. */
+  shared_at: string | null;
+  expires_at: string | null;
+  web_project: boolean;
+  /** Where an HTML page or web project renders, on the separate share
+   *  domain; null when none is configured. */
+  render_url: string | null;
+  /** Where the link lives: the share domain's own page when there is one. */
+  public_url?: string;
+}
+
 /** GET /v1/grants */
 export interface ResourceGrant {
   id: string;
@@ -1482,32 +1637,6 @@ export function accessChannelFields(ch: NetworkChannel): Pick<WorkspaceSession, 
   };
 }
 
-// ── v1.1 M4 — specialist profile (GET /v1/agents/{agent}/profile) ────────────
-// Owners/admins get the full shared instruction set and knowledge list;
-// teammates get a summary (first SUMMARY_CHARS) and a count.
-export interface AgentProfileView {
-  request_approver_email?: string | null;
-  agent_name: string;
-  display_name: string | null;
-  agent_type: string | null;
-  owner_email: string | null;
-  owner_display_name: string | null;
-  visibility: AgentVisibility;
-  purpose: string | null;
-  example_requests: string[];
-  required_inputs: string | null;
-  cost_owner: CostOwner | null;
-  grant_count: number;
-  availability: Record<string, unknown>;
-  can_manage: boolean;
-  /** can_manage view only */
-  shared_instructions?: string | null;
-  allowed_knowledge?: { slug: string; title: string }[];
-  /** teammate view only */
-  shared_instructions_summary?: string | null;
-  allowed_knowledge_count?: number;
-}
-
 // ---------------------------------------------------------------------------
 // Permission model v1.1 — artifact access (files, knowledge) and agent usability
 // ---------------------------------------------------------------------------
@@ -1526,11 +1655,15 @@ export interface AgentUsableBy {
 // Shared team issues. Wire fields match the issue API's persisted records.
 export type IssueStatus = 'open' | 'in_progress' | 'paused' | 'closed';
 export interface WorkspaceIssue {
+  /** The board this issue is on; "team" is the default Team issues board. */
+  board_id?: string;
   linked_channels?: string[];
   due_date?: string | null;
   knowledge_ids?: string[];
   file_ids?: string[];
   id: string;
+  /** Per-workspace sequence (#42) used in links; null only on rare legacy rows. */
+  number?: number | null;
   title: string;
   description: string;
   status: IssueStatus;
@@ -1586,3 +1719,24 @@ export interface AgentService {
 export type AgentServiceInput = Pick<AgentService, 'agent_name' | 'name' | 'description' | 'example_requests' | 'required_inputs' | 'request_approver_email'> & { instructions: string };
 
 export type MessageReaction = { emoji: string; count: number; mine: boolean };
+
+// ── Thread fork lineage ──
+export interface NetworkChannel {
+  /** Name of the thread this one was forked from. */
+  forked_from?: string | null;
+}
+
+export interface WorkspaceSession {
+  /** Name of the thread this one was forked from. */
+  forkedFrom?: string | null;
+}
+
+/** An issue board. "team" is the default Team issues board, which cannot be removed. */
+export interface IssueBoard {
+  id: string;
+  name: string;
+  default: boolean;
+  active_count: number;
+  created_by?: string;
+  can_manage: boolean;
+}

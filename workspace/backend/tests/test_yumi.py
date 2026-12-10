@@ -15,7 +15,7 @@ Covers:
 import asyncio
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.config import config
 from app.models import CloudAgentConfig, EventRecord, WorkspaceMember
@@ -167,7 +167,8 @@ class TestYumiTools:
 
     def _api(self, data):
         from app.services.yumi import WorkspaceApi
-        return WorkspaceApi(data["workspaceId"], data["token"])
+        from tests.conftest import acting_api
+        return acting_api(data["workspaceId"])
 
     def test_pairing_redeem_nodes_and_commands(self, client, yumi_enabled):
         from app.services.yumi import execute_tool
@@ -175,10 +176,15 @@ class TestYumiTools:
         data = _create_workspace(client)
         api = self._api(data)
 
-        # 1. Mint a pairing code.
-        pairing = asyncio.run(execute_tool(api, "yumi", "create_pairing_code", {}))
+        # 1. Mint a pairing code; the setup card carries it too.
+        pairing = asyncio.run(execute_tool(api, "yumi", "create_pairing_code", {"method": "terminal"}))
         assert pairing["ok"], pairing
         assert "-" in pairing["code"] and len(pairing["code"]) == 9
+        assert pairing["_card"]["type"] == "pair_device"
+        assert pairing["_card"]["method"] == "terminal"
+        assert pairing["_card"]["code"] == pairing["code"]
+        assert pairing["_card"]["expires_at"]
+        assert f"agn device connect {pairing['code']}" in pairing["note"]
 
         # 2. A device redeems it (no auth — the code is the credential).
         resp = client.post("/v1/nodes/redeem", json={
@@ -208,6 +214,32 @@ class TestYumiTools:
         cmds = asyncio.run(execute_tool(api, "yumi", "get_node_commands",
                                         {"node_id": node_id}))
         assert cmds["ok"] and cmds["commands"][0]["action"] == "create_agent"
+
+        # 6. Adding an agent on that device is a card, for a node that exists.
+        card = asyncio.run(execute_tool(api, "yumi", "show_setup_card",
+                                        {"card": "add_agent", "node_id": node_id}))
+        assert card["ok"] and card["_card"] == {
+            "type": "add_agent", "node_id": node_id, "node_name": card["_card"]["node_name"],
+        }
+        bad = asyncio.run(execute_tool(api, "yumi", "show_setup_card",
+                                       {"card": "add_agent", "node_id": "nope"}))
+        assert not bad["ok"] and "_card" not in bad
+
+    def test_setup_cards_validate_their_target(self, client, yumi_enabled):
+        from app.services.yumi import execute_tool
+
+        data = _create_workspace(client)
+        api = self._api(data)
+        cloud = asyncio.run(execute_tool(api, "yumi", "show_setup_card", {"card": "cloud_agent"}))
+        assert cloud["ok"] and cloud["_card"] == {"type": "cloud_agent"}
+        sign_in = asyncio.run(execute_tool(api, "yumi", "show_setup_card",
+                                           {"card": "agent_sign_in", "agent_name": "agent-alpha"}))
+        assert sign_in["ok"] and sign_in["_card"] == {"type": "agent_sign_in", "agent_name": "agent-alpha"}
+        missing = asyncio.run(execute_tool(api, "yumi", "show_setup_card",
+                                           {"card": "agent_sign_in", "agent_name": "ghost"}))
+        assert not missing["ok"]
+        unknown = asyncio.run(execute_tool(api, "yumi", "show_setup_card", {"card": "delete_everything"}))
+        assert not unknown["ok"]
 
     def test_remove_agent_action_is_blocked(self, client, yumi_enabled):
         from app.services.yumi import execute_tool
@@ -298,7 +330,7 @@ class TestAssistantLoop:
             "target": channel_target,
             "source": "human:test@example.com",
             "payload": {"content": "hello", "message_type": "chat"},
-            "metadata": {"target_agents": ["yumi"]},
+            "metadata": {"target_agents": ["yumi"], "acting_for": "test@example.com"},
         }
 
         asyncio.run(cloud_agent._invoke_assistant_agent(db, ws_id, event_data, cfg, 0))
@@ -309,6 +341,47 @@ class TestAssistantLoop:
             EventRecord.type == "workspace.message.posted",
         )).scalars().all()
         assert any((p.payload or {}).get("content", "").startswith("Hi! I'm Yumi") for p in posts)
+
+    def test_setup_choice_attaches_a_pairing_card(self, client, yumi_enabled, db, monkeypatch):
+        """A tapped setup choice mints the code before the model answers, and
+        the reply carries it as a card; the model only explains it."""
+        from app.services import cloud_agent
+
+        from tests.conftest import acting_api
+
+        data = _create_workspace(client)
+        ws_id = data["workspaceId"]
+        acting_api(ws_id)  # the person Yumi works for is a signed-in member
+        seen = []
+
+        async def fake_chat_completion_tools(**kwargs):
+            seen.append(kwargs["messages"])
+            return {"role": "assistant", "content": "Here's your code."}
+
+        monkeypatch.setattr(cloud_agent, "chat_completion_tools", fake_chat_completion_tools)
+        cfg = db.execute(select(CloudAgentConfig).where(
+            CloudAgentConfig.workspace_id == ws_id,
+            CloudAgentConfig.agent_name == "yumi",
+        )).scalar_one()
+        event_data = {
+            "target": "openagents:yumi",
+            "source": "human:test@example.com",
+            "payload": {"content": "On my computer", "message_type": "chat"},
+            "metadata": {"target_agents": ["yumi"], "acting_for": "test@example.com", "yumi_setup": "desktop"},
+        }
+        asyncio.run(cloud_agent._invoke_assistant_agent(db, ws_id, event_data, cfg, 0))
+
+        tool_turns = [m for m in seen[0] if m.get("role") == "tool"]
+        assert len(tool_turns) == 1 and "_card" not in tool_turns[0]["content"]
+        reply = db.execute(select(EventRecord).where(
+            EventRecord.network_id == ws_id,
+            EventRecord.source == "openagents:yumi",
+            EventRecord.type == "workspace.message.posted",
+        ).order_by(EventRecord.timestamp.desc())).scalars().first()
+        assert reply.payload["content"] == "Here's your code."
+        cards = reply.metadata_["yumi_cards"]
+        assert len(cards) == 1 and cards[0]["type"] == "pair_device" and cards[0]["method"] == "desktop"
+        assert cards[0]["code"] in tool_turns[0]["content"]
 
 
 class TestNamespaceGuard:
@@ -568,10 +641,9 @@ def _events(client, data, ch, limit=5):
 @pytest.fixture
 def quiet_background(monkeypatch):
     """POST /v1/events schedules background work after the response (push
-    fan-out, cloud-agent invocation, workflow/relay/campaign hooks) that opens
+    fan-out, cloud-agent invocation, workflow/relay hooks) that opens
     its own DB session against the configured DATABASE_URL — not available in
     unit tests. Stub them so posting a message exercises routing only."""
-    import app.services.campaign as campaign
     import app.services.cloud_agent as cloud_agent
     import app.services.integrations as integrations
     import app.services.push as push
@@ -585,7 +657,6 @@ def quiet_background(monkeypatch):
     monkeypatch.setattr(cloud_agent, "invoke_cloud_agents", noop)
     monkeypatch.setattr(workflow, "advance_workflow", noop)
     monkeypatch.setattr(integrations, "relay_for_event", noop)
-    monkeypatch.setattr(campaign, "on_agent_message", noop)
     monkeypatch.setattr(watches, "notify_watchers", noop)
 
 
@@ -665,13 +736,22 @@ class TestDelegationRouting:
 
 
 class TestManagerTools:
-    def test_add_agent_set_leader_read_post(self, client, yumi_enabled, quiet_background):
-        from app.services.yumi import WorkspaceApi, execute_tool
+    def test_add_agent_set_leader_read_post(self, client, db, yumi_enabled, quiet_background):
+        from app.models import Channel
+        from app.services.yumi import execute_tool
+        from tests.conftest import acting_api
 
         data = _create_workspace(client)
-        api = WorkspaceApi(data["workspaceId"], data["token"])
+        # Yumi works for test@example.com, who owns the threads it manages.
+        api = acting_api(data["workspaceId"])
+
+        def owned(name):
+            db.execute(update(Channel).where(Channel.name == name).values(owner_email="test@example.com"))
+            db.commit()
+            return name
+
         # Yumi is deliberately NOT the leader: the built-in may still manage membership.
-        ch = _make_thread(client, data, "Plan", ["agent-alpha"], master="agent-alpha")
+        ch = owned(_make_thread(client, data, "Plan", ["agent-alpha"], master="agent-alpha"))
         _join(client, data, "agent-beta")
 
         res = asyncio.run(execute_tool(api, "yumi", "add_agent_to_thread",
@@ -683,18 +763,20 @@ class TestManagerTools:
                                        {"agent_name": "nobody-here"}, channel_name=ch))
         assert res["ok"] is False
 
+        # Thread leaders (master mode) are retired; the API refuses them.
         res = asyncio.run(execute_tool(api, "yumi", "set_thread_leader",
                                        {"agent_name": "agent-beta"}, channel_name=ch))
-        assert res["ok"], res
-        assert _channel(client, data, ch)["masterAgent"] == "agent-beta"
+        assert res["ok"] is False
 
-        ch2 = _make_thread(client, data, "Research", ["agent-alpha"], master="agent-alpha")
+        ch2 = owned(_make_thread(client, data, "Research", ["agent-alpha"], master="agent-alpha"))
         res = asyncio.run(execute_tool(api, "yumi", "post_to_thread",
                                        {"thread": ch2, "message": "@agent-alpha please review the plan"},
                                        channel_name=ch, allow_delegation=True))
         assert res["ok"] and res["delivered_to"] == ["agent-alpha"], res
         newest = _events(client, data, ch2)[0]
-        assert newest["source"] == "openagents:yumi"
+        # Sent as the person, marked as sent through Yumi.
+        assert newest["source"] == "human:test@example.com"
+        assert newest["metadata"]["sent_via"] == "yumi"
         assert (newest.get("metadata") or {}).get("target_agents") == ["agent-alpha"]
 
         blocked = asyncio.run(execute_tool(api, "yumi", "post_to_thread",
@@ -704,12 +786,12 @@ class TestManagerTools:
 
         res = asyncio.run(execute_tool(api, "yumi", "read_thread", {"thread": ch2}))
         assert res["ok"], res
-        assert res["messages"][-1]["speaker"] == "yumi"
+        assert res["messages"][-1]["speaker"] != "yumi"
         assert "please review the plan" in res["messages"][-1]["text"]
 
         res = asyncio.run(execute_tool(api, "yumi", "list_threads", {}))
         row = next(t for t in res["threads"] if t["thread_id"] == ch)
-        assert row["leader"] == "agent-beta" and "agent-beta" in row["agents"]
+        assert "agent-beta" in row["agents"]
 
 
 class TestAssistantDelegation:
@@ -814,14 +896,29 @@ def test_identity_welcome_includes_the_new_user(db, yumi_enabled):
     assert db.get(ChannelHumanMember, (channel.id, user.email)) is not None
 
 
-def test_yumi_does_not_advertise_identity_only_device_pairing():
+def test_yumi_offers_in_chat_setup_tools():
+    """Yumi acts as the signed-in person (#1084), so it can mint their pairing
+    code and show setup steps as cards in the conversation."""
     from app.services.yumi import build_tools
     names = {tool['function']['name'] for tool in build_tools()}
-    assert 'create_pairing_code' not in names
-    assert 'list_nodes' in names
+    assert {'create_pairing_code', 'show_setup_card', 'list_nodes'} <= names
 
 
-def test_seeded_welcome_asks_where_the_agent_will_run(db, yumi_enabled):
+@pytest.mark.parametrize("metadata,expected", [
+    ({"yumi_setup": "desktop"}, ("create_pairing_code", {"method": "desktop"})),
+    ({"yumi_setup": "terminal"}, ("create_pairing_code", {"method": "terminal"})),
+    ({"yumi_setup": "agent"}, ("create_pairing_code", {"method": "agent"})),
+    ({"yumi_setup": "cloud"}, ("show_setup_card", {"card": "cloud_agent"})),
+    ({"yumi_setup": "rm -rf"}, None),
+    ({}, None),
+    (None, None),
+])
+def test_setup_choice_maps_to_its_first_step(metadata, expected):
+    from app.services.yumi import setup_choice_tool_call
+    assert setup_choice_tool_call(metadata) == expected
+
+
+def test_seeded_welcome_offers_all_four_connection_paths(db, yumi_enabled):
     from app.access import provision_workspace
     from app.models import User
     user = User(email="location-onboarding@example.com", display_name="New User")
@@ -833,6 +930,94 @@ def test_seeded_welcome_asks_where_the_agent_will_run(db, yumi_enabled):
         EventRecord.source == "openagents:yumi",
         EventRecord.type == "workspace.message.posted",
     )).scalar_one()
-    assert "Where will your agent run?" in greeting.payload["content"]
+    assert "How would you like to connect an agent?" in greeting.payload["content"]
     assert greeting.metadata_["onboarding"] == "agent_location"
-    assert greeting.metadata_["suggestions"] == ["On a remote machine", "On my computer"]
+    assert greeting.metadata_["suggestions"] == [
+        "On my computer", "On a remote machine", "From an agent I’m already using", "Use a cloud agent",
+    ]
+
+
+class TestClientPlatformGuide:
+    """Yumi answers a phone user in terms of the mobile app, not the web."""
+
+    def test_mobile_messages_get_the_mobile_guide(self):
+        from app.services import yumi
+        assert yumi.client_platform_guide({"client_platform": "mobile"}) == yumi.MOBILE_CLIENT_GUIDE
+        assert yumi.client_platform_guide({"client_platform": " Mobile "}) == yumi.MOBILE_CLIENT_GUIDE
+
+    def test_other_clients_get_nothing_extra(self):
+        from app.services import yumi
+        for metadata in (None, {}, {"client_platform": "web"}, {"client_platform": 1}, "mobile"):
+            assert yumi.client_platform_guide(metadata) == ""
+
+    def test_mobile_guide_points_at_app_screens(self):
+        from app.services import yumi
+        guide = yumi.MOBILE_CLIENT_GUIDE
+        for screen in ("Members", "Connect another device", "Add an agent", "Chats"):
+            assert screen in guide
+
+
+class TestThinkingOff:
+    """Hidden thinking used up Yumi's max_tokens and left replies empty (2026-12-04)."""
+
+    def _cfg(self, db, ws_id):
+        return db.execute(select(CloudAgentConfig).where(
+            CloudAgentConfig.workspace_id == ws_id,
+            CloudAgentConfig.agent_name == "yumi",
+        )).scalar_one()
+
+    def _event(self):
+        return {
+            "target": "openagents:yumi",
+            "source": "human:test@example.com",
+            "payload": {"content": "hello", "message_type": "chat"},
+            "metadata": {"target_agents": ["yumi"], "acting_for": "test@example.com"},
+        }
+
+    def test_empty_reply_is_retried_with_thinking_off(self, client, yumi_enabled, db, monkeypatch):
+        from app.services import cloud_agent
+
+        data = _create_workspace(client)
+        ws_id = data["workspaceId"]
+        calls = []
+
+        async def fake(**kwargs):
+            calls.append(kwargs)
+            return {"role": "assistant", "content": "" if len(calls) == 1 else "Hi there."}
+
+        monkeypatch.setattr(cloud_agent, "chat_completion_tools", fake)
+        asyncio.run(cloud_agent._invoke_assistant_agent(db, ws_id, self._event(), self._cfg(db, ws_id), 0))
+        assert len(calls) == 2 and all(c["disable_thinking"] for c in calls)
+        reply = db.execute(select(EventRecord).where(
+            EventRecord.network_id == ws_id, EventRecord.source == "openagents:yumi",
+        ).order_by(EventRecord.timestamp.desc())).scalars().first()
+        assert reply.payload["content"] == "Hi there."
+
+    def test_provider_that_rejects_the_parameter_is_asked_without_it(self, monkeypatch):
+        import httpx
+        from openai import BadRequestError
+        from app.services import cloud_providers
+
+        seen = []
+
+        class Completions:
+            async def create(self, **kwargs):
+                seen.append(kwargs)
+                if "extra_body" in kwargs:
+                    raise BadRequestError("unknown parameter", response=httpx.Response(
+                        400, request=httpx.Request("POST", "http://x")), body=None)
+                msg = type("M", (), {"content": "ok", "tool_calls": None})()
+                return type("R", (), {"choices": [type("C", (), {"message": msg})()]})()
+
+        class Client:
+            chat = type("Chat", (), {"completions": Completions()})()
+            async def close(self):
+                pass
+
+        monkeypatch.setattr(cloud_providers, "_make_client", lambda *a, **k: Client())
+        monkeypatch.setattr(cloud_providers, "_NO_THINKING_UNSUPPORTED", set())
+        run = lambda: asyncio.run(cloud_providers.chat_completion_tools(
+            api_key="k", provider="openai", model="m", messages=[], base_url="http://strict", disable_thinking=True))
+        assert run()["content"] == "ok"
+        assert seen[0]["extra_body"] == {"enable_thinking": False} and "extra_body" not in seen[1]
+        assert run()["content"] == "ok" and "extra_body" not in seen[2]  # remembered

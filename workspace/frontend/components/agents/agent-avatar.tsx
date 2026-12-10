@@ -1,5 +1,6 @@
 import Avatar from 'boring-avatars';
 import { cn } from '@/lib/utils';
+import { availabilityDotClass, type AgentAvailability } from '@/lib/collab';
 
 const OA_PALETTE = ['#6366F1', '#8B5CF6', '#06B6D4', '#10B981', '#F59E0B'];
 
@@ -13,12 +14,14 @@ interface AgentAvatarProps {
   name: string;
   size?: number;
   status?: string;
+  /** Takes over from `status` for the dot: the full availability, health check included. */
+  availability?: AgentAvailability;
   showStatus?: boolean;
   className?: string;
   square?: boolean;
 }
 
-export function AgentAvatar({ name, size = 28, status, showStatus = false, className, square = false }: AgentAvatarProps) {
+export function AgentAvatar({ name, size = 28, status, availability, showStatus = false, className, square = false }: AgentAvatarProps) {
   return (
     <div className={cn('relative shrink-0', className)} style={{ width: size, height: size }}>
       <div className={cn(square ? 'rounded-lg' : 'rounded-full', 'overflow-hidden')} style={{ width: size, height: size }}>
@@ -37,13 +40,14 @@ export function AgentAvatar({ name, size = 28, status, showStatus = false, class
       </div>
       {showStatus && (
         <span className={cn(
-          'absolute -bottom-0.5 -right-0.5 rounded-full border-[1.5px] border-background',
+          'absolute -bottom-0.5 -right-0.5 rounded-full border-2 border-background',
           size >= 28 ? 'size-2.5' : 'size-2',
           // Same dots for everyone: green online, amber waiting for a person
           // (a pending approval), grey offline.
-          status === 'online' ? 'bg-green-500'
-            : status === 'waiting' ? 'bg-amber-400 ring-2 ring-amber-400/30'
-            : 'bg-zinc-300 dark:bg-zinc-600'
+          availability ? availabilityDotClass(availability)
+            : status === 'online' ? 'bg-success'
+            : status === 'waiting' ? 'bg-warning ring-2 ring-warning/30'
+            : 'bg-muted-foreground/40'
         )} />
       )}
     </div>

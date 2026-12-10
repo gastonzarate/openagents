@@ -20,7 +20,7 @@ describe('workspace tool modules', () => {
 
   it('drops the tools of each disabled module and nothing else', () => {
     const expected = {
-      files: ['workspace_list_files', 'workspace_read_file', 'workspace_publish_project', 'workspace_write_file', 'workspace_delete_file'],
+      files: ['workspace_list_files', 'workspace_read_file', 'workspace_publish_project', 'workspace_share_live_preview', 'workspace_write_file', 'workspace_delete_file'],
       routines: ['workspace_create_routine', 'workspace_list_routines', 'workspace_update_routine', 'workspace_cancel_routine'],
       timers: ['workspace_create_timer', 'workspace_list_timers', 'workspace_cancel_timer'],
       todos: ['workspace_put_todos', 'workspace_get_todos'],

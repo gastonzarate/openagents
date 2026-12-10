@@ -216,7 +216,8 @@ def is_machine_caller(workspace: Optional[Workspace], token: Optional[str], db: 
         return True
     if db is not None:
         row = db.execute(
-            select(Node.id).where(Node.token == token, Node.workspace_id == workspace.id)
+            select(Node.id).where(Node.token == token, Node.workspace_id == workspace.id,
+                                  Node.scope_channel.is_(None))
         ).first()
         return row is not None
     return False
@@ -411,6 +412,26 @@ def workspace_human_roles(db: Session, workspace: Workspace) -> Dict[str, str]:
         if email:
             out[_norm(email)] = role
     return out
+
+
+def workspace_human_role(db: Session, workspace: Workspace, email: Optional[str]) -> Optional[str]:
+    """One person's entry from workspace_human_roles, without loading everyone."""
+    email = _norm(email)
+    if not email:
+        return None
+    role = db.execute(
+        select(WorkspaceMembership.role)
+        .join(User, WorkspaceMembership.user_id == User.id)
+        .where(WorkspaceMembership.workspace_id == workspace.id, func.lower(User.email) == email)
+        .limit(1)
+    ).scalar()
+    if role:
+        return role
+    for c in (workspace.collaborators or []):
+        if _norm(c.email) == email:
+            r = c.role or "editor"
+            return "member" if r == "editor" else ("guest" if r == "guest" else "viewer")
+    return "owner" if _norm(workspace.creator_email) == email else None
 
 
 def group_members(db: Session, workspace: Workspace, group: SecurityGroup) -> List[dict]:
@@ -853,7 +874,10 @@ def explain(db: Session, principal: Principal, resource: Resource, right: str = 
     from app.services.personal_assistant import is_personal_channel, is_yumi
     if resource.kind == "channel" and resource.obj is not None and is_personal_channel(db, resource.obj):
         own = principal.kind == "human" and principal.email == _norm(resource.obj.owner_email)
-        assistant = principal.kind == "agent" and principal.agent_name == "yumi"
+        # The assistant reads its conversations server-side; a token caller
+        # naming itself "yumi" gets no more than that agent's owner could see.
+        assistant = (principal.kind == "agent" and principal.agent_name == "yumi"
+                     and bool(principal.owner_email) and principal.owner_email == _norm(resource.obj.owner_email))
         return Explanation(bool((own or assistant) and right in ("read", "act")), "personal", "This is a personal Yumi conversation.")
     if resource.kind == "agent" and is_yumi(db, wid, resource.id):
         usable = principal.kind == "human" and resource.id in _builtin_assistant_names(db, wid, principal)

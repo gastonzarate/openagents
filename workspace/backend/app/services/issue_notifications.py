@@ -19,9 +19,8 @@ def notify_issue_completion(db, workspace_id: str, event: dict) -> bool:
 
     if event.get('type') != 'workspace.message.posted' or not str(event.get('source', '')).startswith('openagents:'):
         return False
-    record = db.scalar(select(EventRecord).where(
-        EventRecord.id == event.get('id'), EventRecord.network_id == workspace_id,
-    ).with_for_update())
+    from app.services.event_lookup import event_by_id
+    record = event_by_id(db, event.get('id'), workspace_id, lock=True)
     if not record or record.type != 'workspace.message.posted' or not record.source.startswith('openagents:'):
         return False
     payload = record.payload or {}
@@ -61,6 +60,6 @@ def notify_issue_completion(db, workspace_id: str, event: dict) -> bool:
                title=f'{name} finished work on your issue',
                message=f'{issue.title}\n{content[:240]}',
                channel_name=channel.name,
-               link_url=f'/{workspace.slug or workspace.id}/issues/{issue.id}',
+               link_url=f'/{workspace.slug or workspace.id}/issues/{issue.number or issue.id}',
                recipient_email=requester, kind='issue_completed', action_ref=ref)
     return True

@@ -42,6 +42,11 @@ AGENT_TIMEOUT = timedelta(seconds=config.AGENT_TIMEOUT_SECONDS)
 # Request models
 # ---------------------------------------------------------------------------
 
+# Capabilities a connecting client may declare. None are defined yet, so
+# whatever a client sends is dropped.
+KNOWN_AGENT_CAPABILITIES: frozenset = frozenset()
+
+
 class JoinRequest(BaseModel):
     agent_name: str
     token: str                         # workspace token
@@ -49,6 +54,7 @@ class JoinRequest(BaseModel):
     agent_type: Optional[str] = None   # "claude", "openclaw", etc.
     server_host: Optional[str] = None  # hostname/IP where agent runs
     working_dir: Optional[str] = None  # working directory on the server
+    capabilities: Optional[List[str]] = None  # what the client can do
 
 class LeaveRequest(BaseModel):
     agent_name: str
@@ -257,6 +263,8 @@ def join_network(
         payload["server_host"] = body.server_host
     if body.working_dir:
         payload["working_dir"] = body.working_dir
+    # Only capabilities this server knows; anything else is dropped.
+    payload["capabilities"] = sorted({c for c in (body.capabilities or []) if c in KNOWN_AGENT_CAPABILITIES})
     # A join authenticated with a node token is attributable to a device —
     # stamp it so "which machine runs this agent" is a column, not a guess.
     if body.token:
@@ -290,26 +298,14 @@ def join_network(
             )
         return json_response(ResponseCode.UNAUTHORIZED, "Invalid network token")
 
-    # Credits campaign: server-observed "agent connected" milestone. Runs in a
-    # thread with its own session; no-op unless the campaign is enabled.
-    try:
-        import threading
-        from app.services import campaign as campaign_service
-        threading.Thread(
-            target=campaign_service.on_agent_joined,
-            args=(str(workspace.id), body.agent_type),
-            daemon=True,
-        ).start()
-    except Exception:
-        pass
-
-    return success_response({
+    response = {
         "network_id": str(workspace.id),
         "agent_name": body.agent_name,
         "role": result.metadata.get("role", "member"),
         "status": "online",
         "session_id": result.metadata.get("session_id"),
-    })
+    }
+    return success_response(response)
 
 
 # ---------------------------------------------------------------------------
@@ -657,6 +653,7 @@ def discover(
             "members_can_add_agents": bool(c.members_can_add_agents),
             "director_email": c.director_email,
             "created_by": c.created_by,
+            "forked_from": c.forked_from,
         })
 
     return success_response({

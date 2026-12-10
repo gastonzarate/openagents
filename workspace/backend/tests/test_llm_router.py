@@ -7,10 +7,11 @@ Tests the _route_with_llm function with mocked LLM responses.
 
 import asyncio
 import pytest
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock, AsyncMock
 
 from app.models import Channel, ChannelMember, EventRecord, WorkspaceMember, Workspace
-from app.mods.workspace_mod import _route_with_llm, _handle_message_posted
+from app.mods.workspace_mod import _anthropic_text, _route_with_llm, _handle_message_posted
 from openagents.core.onm_events import Event
 from openagents.core.onm_mods import PipelineContext
 
@@ -27,6 +28,7 @@ def _make_event(source: str, target: str, content: str, message_type: str = "cha
 
 def _mock_anthropic_response(text: str):
     mock_content = MagicMock()
+    mock_content.type = "text"
     mock_content.text = text
     mock_response = MagicMock()
     mock_response.content = [mock_content]
@@ -74,8 +76,35 @@ def _run(coro):
         loop.close()
 
 
+def _thinking_then_text(text: str):
+    """Claude 5 models think by default, so a thinking block can come first."""
+    return SimpleNamespace(content=[
+        SimpleNamespace(type="thinking", thinking="", signature=""),
+        SimpleNamespace(type="text", text=text),
+    ])
+
+
+def test_anthropic_text_skips_thinking_blocks():
+    assert _anthropic_text(_thinking_then_text("next:agent-worker")) == "next:agent-worker"
+    assert _anthropic_text(SimpleNamespace(content=[SimpleNamespace(type="thinking", thinking="")])) == ""
+
+
 class TestRouteWithLLM:
     """Tests for _route_with_llm with Anthropic provider."""
+
+    @patch("app.mods.workspace_mod._get_llm_client")
+    @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
+    @patch("app.mods.workspace_mod._get_router_model", return_value="claude-sonnet-5-5")
+    def test_router_skips_leading_thinking_block(self, _mock_model, _mock_key, mock_get_client, db, multi_agent_workspace):
+        mock_client = MagicMock()
+        mock_client.messages.create.return_value = _thinking_then_text("next:agent-worker")
+        mock_get_client.return_value = (mock_client, "anthropic")
+
+        ws = multi_agent_workspace["workspace"]
+        ch = multi_agent_workspace["channel"]
+        event = _make_event("openagents:agent-master", "channel/session-test", "@agent-worker please do this")
+
+        assert _run(_route_with_llm(ch, event, db, ws)) == ["agent-worker"]
 
     @patch("app.mods.workspace_mod._get_llm_client")
     @patch("app.mods.workspace_mod._get_router_api_key", return_value="test-key")
@@ -720,7 +749,7 @@ class TestRoutingConversationEvidence:
         assert evidence['follow_up_evidence']['dispatched_to']==['agent-worker']
 
 @pytest.mark.parametrize('human_request', [True, False])
-def test_dedicated_classifier_does_not_change_other_routing(db, multi_agent_workspace, monkeypatch, human_request):
+def test_dedicated_classifier_routes_human_and_agent_messages(db, multi_agent_workspace, monkeypatch, human_request):
     from app.config import config
     from app.mods import workspace_mod
     from app.services import message_router
@@ -739,17 +768,13 @@ def test_dedicated_classifier_does_not_change_other_routing(db, multi_agent_work
                         'channel/session-test', 'Please open the page')
     assert _run(_route_with_llm(multi_agent_workspace['channel'], event, db,
                 multi_agent_workspace['workspace'], allow_human_stop=human_request)) == ['agent-worker']
-    if human_request:
-        factory.assert_called_once_with('https://router.example/v1', 'classifier-test-key')
-        general.chat.completions.create.assert_not_called()
-        args = dedicated.chat.completions.create.call_args.kwargs
-        assert args['model'] == 'openagents-routing-qwen3.5-2b'
-        assert args['max_tokens'] == 500
-        assert args['temperature'] == 0
-        assert 'extra_body' not in args
-    else:
-        factory.assert_not_called()
-        assert general.chat.completions.create.call_args.kwargs['model'] == 'general-model'
+    factory.assert_called_once_with('https://router.example/v1', 'classifier-test-key')
+    general.chat.completions.create.assert_not_called()
+    args = dedicated.chat.completions.create.call_args.kwargs
+    assert args['model'] == 'openagents-routing-qwen3.5-2b'
+    assert args['max_tokens'] == 500
+    assert args['temperature'] == 0
+    assert 'extra_body' not in args
 
 
 @pytest.fixture
@@ -854,4 +879,28 @@ def test_anthropic_backup(db, multi_agent_workspace, classifier_clients, monkeyp
     assert result == ['agent-worker']
     assert backup.messages.create.call_args.kwargs['model'] == 'claude-haiku'
     assert 'extra_body' not in backup.messages.create.call_args.kwargs
+    backup.chat.completions.create.assert_not_called()
+
+
+@pytest.mark.parametrize('failure', ['offline', 'ask', 'malformed'])
+def test_agent_message_classifier_falls_back_to_general_router(db, multi_agent_workspace, classifier_clients, failure):
+    """Agent turns use the dedicated model first; "ask" (no chooser for agents) or an error uses the backup."""
+    primary, backup, factory, _ = classifier_clients
+    if failure == 'offline':
+        primary.chat.completions.create.side_effect = RuntimeError('offline')
+    else:
+        primary.chat.completions.create.return_value = _mock_openai_response(
+            {'ask': 'ask', 'malformed': 'I suggest agent-worker'}[failure])
+    event = _make_event('openagents:agent-master', 'channel/session-test', 'Done, worker can take it from here')
+    result = _run(_route_with_llm(multi_agent_workspace['channel'], event, db, multi_agent_workspace['workspace']))
+    assert result == ['agent-worker']
+    factory.assert_called_once_with('https://router.example/v1', 'dedicated-key')
+    assert backup.chat.completions.create.call_args.kwargs['model'] == 'DeepSeek-V4.1-flash'
+
+
+def test_agent_message_dedicated_stop_needs_no_backup(db, multi_agent_workspace, classifier_clients):
+    primary, backup, _, _ = classifier_clients
+    primary.chat.completions.create.return_value = _mock_openai_response('stop')
+    event = _make_event('openagents:agent-master', 'channel/session-test', 'All done, thanks!')
+    assert _run(_route_with_llm(multi_agent_workspace['channel'], event, db, multi_agent_workspace['workspace'])) == []
     backup.chat.completions.create.assert_not_called()

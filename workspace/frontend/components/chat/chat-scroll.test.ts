@@ -17,7 +17,7 @@ let frames: Map<number, FrameRequestCallback>, sequence: number;
 let observers: Set<() => void>;
 let height: number;
 const message = (sessionId = 'first') => ({ messageId: sessionId, sessionId, messageType: 'chat', content: 'hello' }) as any;
-const render = async (session = 'first') => act(async () => root.render(React.createElement(ChatMessages, { messages: [message(session)], showAllSteps: false })));
+const render = async (session = 'first') => act(async () => root.render(React.createElement(ChatMessages, { messages: [message(session)] })));
 const viewport = () => host.querySelector('[tabindex="0"]') as HTMLDivElement;
 async function flush() {
   await act(async () => {
@@ -62,8 +62,24 @@ it('does not pull readers down after a deliberate scroll, but resumes at the bot
   await render(); await flush();
   await act(async () => { viewport().dispatchEvent(new WheelEvent('wheel', { deltaY: -200 })); viewport().scrollTop = 200; viewport().dispatchEvent(new Event('scroll')); });
   height = 2400; await resize(); expect(viewport().scrollTop).toBe(200);
-  await act(async () => { viewport().scrollTop = 2000; viewport().dispatchEvent(new Event('scroll')); });
+  await act(async () => { viewport().dispatchEvent(new WheelEvent('wheel', { deltaY: 200 })); viewport().scrollTop = 2000; viewport().dispatchEvent(new Event('scroll')); });
   height = 2600; await resize(); expect(viewport().scrollTop).toBe(2200);
+});
+it('keeps a small upward scroll and ignores resize-driven scroll events near the bottom', async () => {
+  await render(); await flush();
+  await act(async () => {
+    viewport().dispatchEvent(new WheelEvent('wheel', { deltaY: -40 }));
+    viewport().scrollTop = 560;
+    viewport().dispatchEvent(new Event('scroll'));
+  });
+  height = 2400; await resize();
+  expect(viewport().scrollTop).toBe(560);
+  // A virtual row remeasurement can temporarily put the reader near the
+  // estimated bottom. That is not a request to follow incoming messages.
+  height = 900;
+  await act(async () => { viewport().scrollTop = 500; viewport().dispatchEvent(new Event('scroll')); });
+  height = 2400; await resize();
+  expect(viewport().scrollTop).toBe(500);
 });
 it('resets user scroll intent when switching threads and cleans up pending work', async () => {
   await render(); await flush();
@@ -78,11 +94,11 @@ it('resets user scroll intent when switching threads and cleans up pending work'
 it.each(['/?message=older', '/acme/threads/thread-id/messages/older'])('loads earlier history for a message link %s and scrolls to its row instead of the bottom', async (url) => {
   window.history.replaceState(null, '', url);
   const loadOlder = vi.fn().mockResolvedValue(undefined);
-  await act(async () => root.render(React.createElement(ChatMessages, { messages: [message()], showAllSteps: false, hasOlder: true, loadOlder })));
+  await act(async () => root.render(React.createElement(ChatMessages, { messages: [message()], hasOlder: true, loadOlder })));
   await flush();
   expect(loadOlder).toHaveBeenCalledTimes(1);
   expect(viewport().scrollTop).toBe(0);
-  await act(async () => root.render(React.createElement(ChatMessages, { messages: [{...message(),messageId:'older'},message()], showAllSteps: false, hasOlder: false, loadOlder })));
+  await act(async () => root.render(React.createElement(ChatMessages, { messages: [{...message(),messageId:'older'},message()], hasOlder: false, loadOlder })));
   await flush();
   expect(scrollToIndex).toHaveBeenCalledWith(0,{align:'center'});
   expect(viewport().scrollTop).toBe(0);

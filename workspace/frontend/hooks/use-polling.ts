@@ -1,9 +1,11 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { workspaceApi } from '@/lib/api';
 import { eventToMessage } from '@/lib/types';
 import { compareMessages, mergeMessages } from '@/lib/message-merge';
+import { useLiveStream } from '@/lib/live-stream-context';
+import { belongsToDM, parseDMSession } from '@/components/chat/chat-message-cache';
 import type { ONMEvent, WorkspaceMessage } from '@/lib/types';
 
 interface UsePollingOptions {
@@ -13,29 +15,12 @@ interface UsePollingOptions {
   initialMessages?: WorkspaceMessage[];
 }
 
-/** Parse a DM session ID like "dm:agentA,agentB" into agent addresses. */
-function parseDMSession(sessionId: string | null): [string, string] | null {
-  if (!sessionId?.startsWith('dm:')) return null;
-  const parts = sessionId.slice(3).split(',', 2);
-  if (parts.length === 2) return [parts[0], parts[1]];
-  return null;
-}
-
-function normalizeAgentAddress(address: string): string {
-  return address.replace(/^openagents:/, '');
-}
-
 function messageBelongsToSession(
   msg: WorkspaceMessage,
   sessionId: string,
   dmPair: [string, string] | null,
 ): boolean {
-  if (!dmPair) return msg.sessionId === sessionId;
-  return (
-    msg.sessionId === sessionId ||
-    dmPair.includes(msg.sessionId) ||
-    dmPair.map(normalizeAgentAddress).includes(normalizeAgentAddress(msg.sessionId))
-  );
+  return dmPair ? belongsToDM(msg, sessionId, dmPair) : msg.sessionId === sessionId;
 }
 
 function scopeMessageToSession(
@@ -93,9 +78,20 @@ export function useMessagePolling({ sessionId, enabled = true, initialMessages }
   const agentWorkingRef = useRef(false);
   const pollInFlightRef = useRef<{ sessionId: string } | null>(null);
 
-  // Reset when session changes
-  useEffect(() => {
+  // Switch the displayed data before the browser paints the newly selected
+  // thread. A passive effect leaves one frame of the previous/empty thread,
+  // followed by another frame of the loading spinner on a cache miss.
+  //
+  // <Activity> re-runs this when a kept-alive thread view is shown again with
+  // the same session. Its messages are still on screen and the reconnecting
+  // stream backfills anything missed (see onopen below), so only a real
+  // session change resets — resetting on reveal blanked the thread to a
+  // spinner and reloaded its whole history on every switch back.
+  const seededSessionRef = useRef<string | null | undefined>(undefined);
+  useLayoutEffect(() => {
     currentSessionRef.current = sessionId;
+    if (seededSessionRef.current === sessionId) return;
+    seededSessionRef.current = sessionId;
     const nextDMPair = parseDMSession(sessionId);
     const scopedInitialMessages = sessionId && initialMessages
       ? scopeMessagesToSession(initialMessages, sessionId, nextDMPair)
@@ -117,7 +113,7 @@ export function useMessagePolling({ sessionId, enabled = true, initialMessages }
       oldestIdRef.current = null;
       historyLoadedRef.current = false;
       setHasOlder(false);
-      setLoading(false);
+      setLoading(!!sessionId);
     }
   }, [sessionId]); // intentionally omit initialMessages — only seed on session change
 
@@ -151,6 +147,7 @@ export function useMessagePolling({ sessionId, enabled = true, initialMessages }
 
   // Load recent history (newest messages first, then reverse for display)
   const dmPair = useMemo(() => parseDMSession(sessionId), [sessionId]);
+  const live = useLiveStream();
 
   const loadHistory = useCallback(async (): Promise<boolean> => {
     if (!sessionId) return false;
@@ -311,6 +308,35 @@ export function useMessagePolling({ sessionId, enabled = true, initialMessages }
       });
     }
 
+    // The workspace's live stream (beta setting "realtime_stream") carries this
+    // thread or DM on the tab's single connection. Catch up with a poll on
+    // every (re)connect or when it reports it may have missed something. When
+    // it is not live, fall through to the per-thread stream and polling below.
+    const liveStream = live.state === 'live' ? live.stream : null;
+    if (liveStream) {
+      const offEvent = liveStream.onEvent((event) => {
+        if (cancelled || sessionId !== currentSessionRef.current) return;
+        if (event.type && event.type !== 'workspace.message.posted') return;
+        try {
+          const msg = scopeMessageToSession(eventToMessage(event as unknown as ONMEvent), sessionId, dmPair);
+          if (!msg) return;
+          bumpNewest(msg);
+          setMessages((prev) => mergeMessages(prev, [msg]));
+        } catch {
+          // malformed event
+        }
+      });
+      const offSync = liveStream.onResync(() => {
+        if (!cancelled && newestIdRef.current) void poll();
+      });
+      if (historyLoadedRef.current && newestIdRef.current) void poll();
+      return () => {
+        cancelled = true;
+        offEvent();
+        offSync();
+      };
+    }
+
     // Try SSE first for instant updates, fall back to polling
     const isDM = sessionId.startsWith('dm:');
     let eventSource: EventSource | null = null;
@@ -426,7 +452,7 @@ export function useMessagePolling({ sessionId, enabled = true, initialMessages }
       if (retryTimeout) clearTimeout(retryTimeout);
       if (connectTimeout) clearTimeout(connectTimeout);
     };
-  }, [sessionId, enabled, poll, loadHistory, reconnectNonce]);
+  }, [sessionId, enabled, poll, loadHistory, reconnectNonce, live.state, live.stream, dmPair, bumpNewest]);
 
   // Recover after the tab is backgrounded (esp. mobile browsers, which suspend
   // timers and kill the EventSource). On return to the foreground: immediately

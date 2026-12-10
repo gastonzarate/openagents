@@ -62,9 +62,9 @@ it('offers a key, the desktop app, and agn login on a device that has it', async
   expect(text).toContain(t('connect.nodeNeedsLoginDesktop', { device: 'racknerd-363e14e', label: codexEntry.label }));
   expect(hint().querySelector('code')!.textContent).toBe('agn login codex');
   expect(downloads()).toEqual([
+    'https://openagents.org/api/download/launcher/windows',
     'https://openagents.org/api/download/launcher/mac',
     'https://openagents.org/api/download/launcher/mac-intel',
-    'https://openagents.org/api/download/launcher/windows',
   ]);
 });
 
@@ -153,7 +153,8 @@ it('warns, then lets the agent be added anyway when nothing is signed in and no 
 });
 
 it('shows agn login in the sign-in choice and its hint on a device that has it', async () => {
-  await open('codex', { loginCommand: 'agn login codex' });
+  // Signed in, so the sign-in is the choice on show.
+  await open('codex', { loginCommand: 'agn login codex', ready: true, signedIn: true });
   expect(host.querySelector('[data-testid="agent-setup-signin-hint"]')!.textContent)
     .toContain(t('connect.byokDeviceSignInHint', { label: codexEntry.label, command: 'agn login codex' }));
   expect(host.textContent).toContain(t('connect.byokDeviceSignIn', { command: 'agn login codex' }));

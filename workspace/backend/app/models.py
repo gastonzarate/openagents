@@ -13,12 +13,13 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    String,
+    CheckConstraint,
     BigInteger,
     Boolean,
     Column,
     Date,
     DateTime,
-    Float,
     ForeignKey,
     Index,
     Integer,
@@ -26,6 +27,7 @@ from sqlalchemy import (
     PrimaryKeyConstraint,
     Text,
     UniqueConstraint,
+    func,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -66,6 +68,9 @@ class EventRecord(Base):
 
     __table_args__ = (
         Index("idx_events_network_type", "network_id", "type"),
+        # JSON ->> expression is PostgreSQL-only; SQLite (tests) skips this index.
+        Index("idx_events_routine_history", "network_id", payload["routine_id"].astext, timestamp.desc(),
+              postgresql_where=text("source = 'system:routine'")).ddl_if(dialect="postgresql"),
         Index("idx_events_network_target", "network_id", "target"),
         Index("idx_events_network_timestamp", "network_id", "timestamp"),
         Index("idx_events_network_type_target_ts", "network_id", "type", "target", "timestamp"),
@@ -132,6 +137,9 @@ class Workspace(Base):
     memberships = relationship("WorkspaceMembership", back_populates="workspace", cascade="all, delete-orphan")
     nodes = relationship("Node", back_populates="workspace", cascade="all, delete-orphan")
 
+    # Sign-in looks up legacy-owned workspaces by lower(creator_email) (migration 095).
+    __table_args__ = (Index("idx_workspaces_creator_email_lower", func.lower(creator_email)),)
+
 
 class WorkspaceMember(Base):
     """Agent membership in a workspace (network membership)."""
@@ -156,6 +164,9 @@ class WorkspaceMember(Base):
     status = Column(Text, default="offline")         # online | offline
     last_heartbeat = Column(DateTime(timezone=True), nullable=True)
     joined_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))
+    # What the connected client says it can do, refreshed on every join. Only
+    # capabilities this server knows are stored.
+    capabilities = Column(JSONB, nullable=True)
     # Opaque token assigned on each /v1/join. Subsequent heartbeats and
     # message posts must carry this id; a newer join rotates it so any
     # stale client (e.g. ghost adapter, second daemon on same config)
@@ -228,6 +239,9 @@ class Channel(Base):
     created_by = Column(Text, nullable=True)
     master_agent = Column(Text, nullable=True)       # per-channel master
     resume_from = Column(Text, nullable=True)         # channel name to resume context from
+    # Thread fork lineage: the source thread's name and the last message copied.
+    forked_from = Column(Text, nullable=True)
+    forked_at_event_id = Column(Text, nullable=True)
     # Multi-agent collaboration mode for this thread:
     #   "dynamic"  → LLM router picks next speaker (generic prompt) [default]
     #   "master"   → deterministic star: humans + sub-agents route to the
@@ -389,8 +403,8 @@ class User(Base):
     firebase_uid = Column(Text, nullable=True)           # Google/Firebase `uid` claim
     apple_sub = Column(Text, nullable=True)              # Sign in with Apple `sub` claim
     display_name = Column(Text, nullable=True)
-    # User-set profile picture: an https:// URL or a small data:image/... URL
-    # (the frontend downscales uploads client-side before saving).
+    # Profile picture: a user-set photo or the verified provider's default.
+    # Uploaded images are downscaled client-side to a small data:image URL.
     avatar_url = Column(Text, nullable=True)
     # Has this account dismissed the first-run welcome? Per-account (not
     # per-device) so mobile onboarding shows exactly once across devices.
@@ -407,6 +421,56 @@ class User(Base):
     __table_args__ = (
         UniqueConstraint("email", name="uq_users_email"),
     )
+
+
+class PublicProfile(Base):
+    __tablename__ = "public_profiles"
+
+    user_id = Column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    handle = Column(String(28), nullable=False)
+    bio = Column(String(160), nullable=False, default="", server_default="")
+    is_public = Column(Boolean, nullable=False, default=False, server_default=text("FALSE"))
+    claimed_at = Column(DateTime(timezone=True), nullable=False, default=_now, server_default=text("NOW()"))
+    # Set when the one allowed handle change is used; the change window closes then.
+    handle_changed_at = Column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("handle", name="uq_public_profiles_handle"),
+        CheckConstraint("handle = lower(handle)", name="ck_public_profiles_handle_lowercase"),
+    )
+
+
+class ProfileLink(Base):
+    """An account's profile page at a random address (/u/~<public_id>), shown unless hidden.
+
+    Created the first time the page is needed. Once a handle is claimed the
+    random address redirects to /u/<handle>; hidden applies to both.
+    """
+    __tablename__ = "profile_links"
+
+    user_id = Column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    public_id = Column(String(16), nullable=False)
+    hidden = Column(Boolean, nullable=False, default=False, server_default=text("FALSE"))
+    created_at = Column(DateTime(timezone=True), nullable=False, default=_now, server_default=text("NOW()"))
+
+    __table_args__ = (UniqueConstraint("public_id", name="uq_profile_links_public_id"),)
+
+
+class ProfileHandlePrompt(Base):
+    """An account that answered "Not now" to the choose-a-handle prompt."""
+    __tablename__ = "profile_handle_prompts"
+
+    user_id = Column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    dismissed_at = Column(DateTime(timezone=True), nullable=False, default=_now, server_default=text("NOW()"))
+
+
+class ProfileHandleHold(Base):
+    """A handle given up by a change, kept from other accounts until held_until."""
+    __tablename__ = "profile_handle_holds"
+
+    handle = Column(String(28), primary_key=True)
+    user_id = Column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    held_until = Column(DateTime(timezone=True), nullable=False)
 
 
 class WorkspaceMembership(Base):
@@ -503,6 +567,11 @@ class Node(Base):
     # revocation. Stored raw for parity with workspaces.password_hash; hashing
     # both is a later hardening pass.
     token = Column(Text, nullable=True, unique=True, index=True)
+    # A limited connection: it may only run scope_agent and only in the thread
+    # scope_channel. This server never creates one; a row that has these set
+    # is refused everywhere. NULL = the usual full device connection.
+    scope_channel = Column(Text, nullable=True)
+    scope_agent = Column(Text, nullable=True)
     name = Column(Text, nullable=True)                  # display name (defaults to hostname)
     hostname = Column(Text, nullable=True)
     device_type = Column(Text, default="unknown")       # server | laptop | desktop | unknown
@@ -658,6 +727,51 @@ class FileRecord(Base):
     __table_args__ = (
         Index("idx_files_workspace_status", "workspace_id", "status"),
         Index("idx_files_trash", "workspace_id", "trash_id"),
+    )
+
+
+class PublicShare(Base):
+    """An "anyone with the link" public link to a snapshot of one artifact.
+
+    Opening /share/artifact/<token> needs no sign-in and no workspace
+    membership. What it serves is a copy taken when the link was made (or last
+    refreshed), never the live artifact, so later edits — an agent rewriting
+    the file — do not reach the public until a person shares again.
+
+    ``resource_kind`` is "file" or "knowledge"; a web project is a file. An
+    artifact has at most one live link: refreshing keeps the token and
+    replaces the snapshot; revoking stamps revoked_at, and sharing again mints
+    a new token, so an old link never comes back to life. ``assets`` holds the
+    images a shared markdown document embeds, copied with it.
+    """
+    __tablename__ = "public_shares"
+
+    id = Column(Text, primary_key=True, default=_uuid)
+    workspace_id = Column(UUID(as_uuid=False), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    resource_kind = Column(Text, nullable=False)
+    resource_id = Column(Text, nullable=False)
+    token = Column(Text, unique=True, nullable=False)
+    created_by = Column(Text, nullable=False)          # "human:<email>"
+    approval_id = Column(Text, nullable=True)          # set when an agent asked and a person approved
+    title = Column(Text, nullable=False)
+    content_type = Column(Text, nullable=True)
+    size = Column(BigInteger, nullable=True)
+    storage_key = Column(Text, nullable=False)         # the snapshot, not the artifact's own object
+    assets = Column(JSONB, nullable=True)
+    entrypoint = Column(Text, nullable=True)          # the page an HTML file or web project opens on
+    expires_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))
+    snapshot_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        Index("idx_public_shares_resource", "resource_kind", "resource_id"),
+        # At most one live link per artifact, even when two creates race.
+        Index(
+            "uq_public_shares_live", "resource_kind", "resource_id", unique=True,
+            postgresql_where=text("revoked_at IS NULL"),
+            sqlite_where=text("revoked_at IS NULL"),
+        ),
     )
 
 
@@ -827,15 +941,35 @@ class TodoRecord(Base):
     )
 
 
+class IssueBoard(Base):
+    """An extra issue board. Issues with no board are on the default
+    "Team issues" board, which is not stored and cannot be removed."""
+    __tablename__ = "issue_boards"
+    id = Column(Text, primary_key=True, default=_uuid)
+    workspace_id = Column(UUID(as_uuid=False), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    name = Column(Text, nullable=False)
+    created_by = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))
+
+    __table_args__ = (
+        Index("idx_issue_boards_workspace", "workspace_id"),
+    )
+
+
 class Issue(Base):
     """A durable team discussion; creating one never starts agent work."""
     __tablename__ = "issues"
+    # NULL = the default "Team issues" board.
+    board_id = Column(Text, ForeignKey("issue_boards.id", ondelete="SET NULL"), nullable=True, index=False)
 
     knowledge_ids = Column(JSONB, nullable=False, default=list, server_default=text("'[]'"))
     file_ids = Column(JSONB, nullable=False, default=list, server_default=text("'[]'"))
 
     id = Column(Text, primary_key=True, default=_uuid)
     workspace_id = Column(UUID(as_uuid=False), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    # Per-workspace sequence (#1, #2, …) for short links; NULL only for rows
+    # written by an older app version during a rolling deploy.
+    number = Column(Integer, nullable=True)
     title = Column(Text, nullable=False)
     description = Column(Text, nullable=False, default="", server_default="")
     status = Column(Text, nullable=False, default="open", server_default="open")
@@ -849,7 +983,11 @@ class Issue(Base):
     created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))
     updated_at = Column(DateTime(timezone=True), default=_now, onupdate=_now, server_default=text("NOW()"))
 
-    __table_args__ = (Index("idx_issues_workspace_status", "workspace_id", "status"),)
+    __table_args__ = (
+        Index("idx_issues_workspace_status", "workspace_id", "status"),
+        Index("idx_issues_board", "board_id"),
+        Index("uq_issues_workspace_number", "workspace_id", "number", unique=True),
+    )
 
 
 class IssueAgentSharing(Base):
@@ -1059,6 +1197,8 @@ class RoutineRecord(Base):
     id = Column(Text, primary_key=True, default=_uuid)
     workspace_id = Column(UUID(as_uuid=False), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
     channel_name = Column(Text, nullable=False)
+    # The conversation that owns the routine; execution stays in channel_name.
+    source_channel_name = Column(Text, nullable=True)
     thread_id = Column(Text, nullable=True)
     created_by = Column(Text, nullable=False)              # "openagents:agent-name"
     name = Column(Text, nullable=False)                     # human-readable label
@@ -1078,6 +1218,7 @@ class RoutineRecord(Base):
     created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))
 
     __table_args__ = (
+        Index("idx_routines_source_channel", "workspace_id", "source_channel_name"),
         Index("idx_routines_workspace_channel", "workspace_id", "channel_name"),
         Index("idx_routines_next_fires_status", "next_fires_at", "status"),
     )
@@ -1163,7 +1304,8 @@ class HostedAgent(Base):
     external_id = Column(Text, nullable=True)
     node_id = Column(UUID(as_uuid=False), ForeignKey("nodes.id", ondelete="SET NULL"), nullable=True)
     owner_email = Column(Text, nullable=False)
-    # launching | setup (owner must finish sign-in/payment on Acenta) | active | terminating
+    # launching | setup (owner must finish sign-in/payment on Acenta) | active | terminating,
+    # or linked | unlinking for an existing agent added from the owner's Acenta account
     status = Column(Text, nullable=False, default="launching")
     # Acenta launch page while status is "setup"; it requires the owner's sign-in.
     setup_url = Column(Text, nullable=True)
@@ -1475,43 +1617,6 @@ class ModelAccess(Base):
     created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))
 
 
-class CampaignAccount(Base):
-    """Per-user model-gateway API key minted for the credits campaign.
-
-    The full key is stored so the UI can re-display it — acceptable because it
-    is a hard-capped campaign credential on our own gateway, not a user secret.
-    One row per user (gateway also enforces unique external_id).
-    """
-    __tablename__ = "campaign_accounts"
-
-    user_id = Column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
-    gateway_key_id = Column(Integer, nullable=False)   # numeric id used by /admin/credits
-    api_key = Column(Text, nullable=False)
-    created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))
-
-
-class CampaignGrant(Base):
-    """Ledger of campaign credit grants, one row per (user, milestone).
-
-    milestone is "signup" | "first_agent" | "first_conversation" |
-    "second_agent" | "second_agent_response" | "daily:<YYYY-MM-DD>".
-    The unique constraint is the first idempotency wall; the gateway's
-    idempotency_key ({user_id}:{milestone}) is the second.
-    """
-    __tablename__ = "campaign_grants"
-
-    id = Column(UUID(as_uuid=False), primary_key=True, default=_uuid, server_default=text("gen_random_uuid()"))
-    user_id = Column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    milestone = Column(Text, nullable=False)
-    amount_usd = Column(Float, nullable=False)
-    new_limit_usd = Column(Float, nullable=True)       # gateway-confirmed limit after the grant
-    created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))
-
-    __table_args__ = (
-        UniqueConstraint("user_id", "milestone", name="uq_campaign_grants_user_milestone"),
-    )
-
-
 class Feedback(Base):
     """In-app user feedback — bug reports and feature requests.
 
@@ -1768,6 +1873,39 @@ class DirectThreadPreference(Base):
     starred = Column(Boolean, nullable=False, default=False, server_default=text('FALSE'))
 
 
+class DmPairSummary(Base):
+    """Per-pair DM totals for GET /v1/events/conversations, maintained by the
+    PostgreSQL trigger ``events_dm_pair_summary`` (migration 101). Rows of a
+    workspace are only complete once ``DmSummaryBackfill`` has a row for it;
+    ``msg_count`` <= 0 means no messages remain."""
+    __tablename__ = 'dm_pair_summaries'
+    workspace_id = Column(UUID(as_uuid=False), primary_key=True)
+    agent_a = Column(Text, primary_key=True)
+    agent_b = Column(Text, primary_key=True)
+    msg_count = Column(BigInteger, nullable=False, default=0, server_default=text('0'))
+    last_ts = Column(BigInteger, nullable=False, default=0, server_default=text('0'))
+
+
+class DmSummaryBackfill(Base):
+    """A workspace whose dm_pair_summaries include its full history."""
+    __tablename__ = 'dm_summary_backfills'
+    workspace_id = Column(UUID(as_uuid=False), primary_key=True)
+    completed_at = Column(DateTime(timezone=True), nullable=False, default=_now, server_default=text('NOW()'))
+
+
+class PersonalSetting(Base):
+    """One person's own settings in a workspace, shared by all their devices
+    (web, desktop app, phone). ``key`` names the setting — "thread_projects"
+    is their projects and which threads are in each — and ``value`` is its
+    JSON. Nobody else reads or writes it."""
+    __tablename__ = 'personal_settings'
+    workspace_id = Column(UUID(as_uuid=False), ForeignKey('workspaces.id', ondelete='CASCADE'), primary_key=True)
+    user_email = Column(Text, primary_key=True)
+    key = Column(Text, primary_key=True)
+    value = Column(JSONB, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=_now, onupdate=_now, server_default=text("NOW()"))
+
+
 class ReadMarker(Base):
     """A person's last-read position in one thread or DM, shared by all of
     their devices. `session_id` is the client session id: the thread name, or
@@ -1788,3 +1926,61 @@ class ProjectPreviewTicket(Base):
     storage_key = Column(Text, nullable=False)
     principal = Column(JSONB, nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
+
+
+class PersonalAccessToken(Base):
+    """A credential that lets another app act for one person on the agent hub.
+
+    `kind="api_key"` rows are keys a person creates and pastes into an app
+    (for example a personal assistant's instructions). `kind="oauth"` rows are
+    issued to an OAuth client (ChatGPT, Claude) at the end of the consent flow
+    and carry a refresh token. Either way only hashes are stored, and the
+    credential is accepted solely by the hub API and the MCP endpoint — never
+    by the rest of the workspace API.
+    """
+    __tablename__ = "personal_access_tokens"
+
+    id = Column(Text, primary_key=True, default=_uuid)
+    user_id = Column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    kind = Column(Text, nullable=False, default="api_key", server_default="api_key")
+    name = Column(Text, nullable=False)
+    client_id = Column(Text, nullable=True)
+    token_hash = Column(Text, nullable=False, unique=True)
+    token_prefix = Column(Text, nullable=False)
+    refresh_hash = Column(Text, nullable=True, unique=True)
+    expires_at = Column(DateTime(timezone=True), nullable=True)
+    refresh_expires_at = Column(DateTime(timezone=True), nullable=True)
+    last_used_at = Column(DateTime(timezone=True), nullable=True)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))
+
+    __table_args__ = (
+        Index("idx_personal_access_tokens_user", "user_id"),
+    )
+
+
+class OAuthClient(Base):
+    """A client registered through OAuth dynamic client registration (RFC 7591).
+
+    Public clients only: they prove possession with PKCE, so no secret is kept.
+    """
+    __tablename__ = "oauth_clients"
+
+    client_id = Column(Text, primary_key=True)
+    client_name = Column(Text, nullable=False)
+    redirect_uris = Column(JSONB, nullable=False, default=list, server_default=text("'[]'"))
+    created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))
+
+
+class OAuthAuthorizationCode(Base):
+    """A single-use authorization code from the consent page (10-minute life)."""
+    __tablename__ = "oauth_authorization_codes"
+
+    code_hash = Column(Text, primary_key=True)
+    client_id = Column(Text, ForeignKey("oauth_clients.client_id", ondelete="CASCADE"), nullable=False)
+    user_id = Column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    redirect_uri = Column(Text, nullable=False)
+    code_challenge = Column(Text, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    used_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))

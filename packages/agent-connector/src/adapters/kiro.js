@@ -79,6 +79,7 @@ const {
   interpretUpdate,
   permissionOutcome,
   isStaleSessionError,
+  isSessionBusyError,
   rpcErrorText,
   agentNotFoundMessage,
 } = require('./kiro-runtime');
@@ -687,7 +688,7 @@ class KiroAdapter extends BaseAdapter {
 
     const result = {
       stopReason: null, text: '', sessionId: null, anyOutput: false, userStopped: false,
-      staleSession: false, agentNotFound: null, error: null, stderr: '', watchdog: false,
+      staleSession: false, sessionBusy: false, agentNotFound: null, error: null, stderr: '', watchdog: false,
       mcpBlocked: null, diagnostic: null,
     };
 
@@ -710,6 +711,11 @@ class KiroAdapter extends BaseAdapter {
         } catch (e) {
           if (e instanceof AcpRpcError && isStaleSessionError(e.rpcError)) {
             result.staleSession = true;
+            return result;
+          }
+          if (e instanceof AcpRpcError && isSessionBusyError(e.rpcError)) {
+            this._log(`Kiro session/load refused: ${truncate(rpcErrorText(e.rpcError), 200)}`, 'warn');
+            result.sessionBusy = true;
             return result;
           }
           throw e;
@@ -880,6 +886,9 @@ class KiroAdapter extends BaseAdapter {
 
     // One retry: a remembered session the CLI no longer has is worth
     // re-running fresh rather than failing the message.
+    // A session another Kiro process holds is replaced the same way: the
+    // new one starts from the channel recap and becomes the channel's thread,
+    // so later turns continue it rather than each borrowing a fresh one.
     const profileHash = this._profileHash(workingDir, settings.agent);
     for (let attempt = 0; attempt < 2; attempt++) {
       const resumable = attempt === 0 ? this._resumableSession(channel, workingDir, settings.agent, profileHash) : null;
@@ -902,11 +911,15 @@ class KiroAdapter extends BaseAdapter {
         channel, bin, args, cwd: workingDir, env, resumeId, mcpServers, blocks, secrets,
       });
 
-      if (run.staleSession) {
-        this._log(`Kiro session ${resumeId} is gone — clearing and starting a fresh one`, 'warn');
+      if (run.staleSession || run.sessionBusy) {
+        this._log(run.sessionBusy
+          ? `Kiro session ${resumeId} is open in another Kiro process — starting a fresh one`
+          : `Kiro session ${resumeId} is gone — clearing and starting a fresh one`, 'warn');
         this._clearSession(channel);
         if (attempt === 0) {
-          await this.sendStatus(channel, 'Previous Kiro session was unavailable — starting a new one.');
+          await this.sendStatus(channel, run.sessionBusy
+            ? 'Previous Kiro session is open in another Kiro process on this machine — starting a new one.'
+            : 'Previous Kiro session was unavailable — starting a new one.');
           continue;
         }
       }

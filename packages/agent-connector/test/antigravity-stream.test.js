@@ -4,6 +4,8 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const {
+  agyPromptFitsArgv,
+  agyStdinMessage,
   buildAgyArgv,
   parseAgyEvent,
   toolPreview,
@@ -41,6 +43,32 @@ describe('buildAgyArgv', () => {
   it('drops the conversation when skipResume is set', () => {
     const args = buildAgyArgv({ prompt: 'hi', conversationId: 'c-1', skipResume: true });
     assert.ok(!args.includes('--conversation'));
+  });
+  it('leaves the prompt out of argv when it goes over stdin', () => {
+    const args = buildAgyArgv({ prompt: 'x'.repeat(50000), conversationId: 'c-1', viaStdin: true });
+    assert.deepEqual(args.slice(0, 2), ['--input-format', 'stream-json']);
+    assert.ok(!args.includes('-p'));
+    assert.ok(args.includes('--output-format') && args.includes('--conversation'));
+    assert.ok(args.every((a) => a.length < 100));
+  });
+});
+
+describe('long prompts', () => {
+  // A one-word message failed with "spawn ENAMETOOLONG" on Windows: the
+  // system prompt plus a large pinned glossary passed the 32,767-character
+  // command-line limit.
+  it('keeps a Windows command line under its limit', () => {
+    assert.equal(agyPromptFitsArgv('x'.repeat(5000), 'win32'), true);
+    assert.equal(agyPromptFitsArgv('x'.repeat(30000), 'win32'), false);
+    assert.equal(agyPromptFitsArgv('x'.repeat(30000), 'darwin'), true);
+    assert.equal(agyPromptFitsArgv('x'.repeat(200000), 'linux'), false);
+  });
+
+  it('writes the prompt as one stream-json user event line', () => {
+    const line = agyStdinMessage('第一行\n"quoted"');
+    assert.ok(line.endsWith('\n'));
+    assert.equal(line.trim().split('\n').length, 1);
+    assert.deepEqual(JSON.parse(line), { event: 'user', message: { content: '第一行\n"quoted"' } });
   });
 });
 
@@ -143,9 +171,65 @@ describe('classifyAgyFailure', () => {
     assert.match(message, /GEMINI_API_KEY/);
   });
 
+  it('reads a used-up quota as quota, with when it resets', () => {
+    // agy, verbatim (daily errors dashboard, 2026-11-25).
+    const { kind, message } = classifyAgyFailure({
+      code: 3,
+      stderr: 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 167h31m29s.',
+    });
+    assert.equal(kind, 'quota');
+    assert.match(message, /used up its quota/);
+    assert.match(message, /Resets in 167h31m29s/);
+    assert.doesNotMatch(message, /check the sign-in/);
+  });
+
+  it('quotes the reset time from stderr when the result error is only the headline', () => {
+    const { kind, message } = classifyAgyFailure({
+      code: 3, error: 'Individual quota reached.', stderr: 'Resets in 12h3m.',
+    });
+    assert.equal(kind, 'quota');
+    assert.match(message, /Individual quota reached\.\nResets in 12h3m\./);
+  });
+
+  it('leaves the Gemini API per-minute throttle out of the quota message', () => {
+    const { kind } = classifyAgyFailure({
+      code: 1, stderr: 'RESOURCE_EXHAUSTED: You exceeded your current quota, please retry in 30s',
+    });
+    assert.notEqual(kind, 'quota');
+  });
+
   it('classifies unknown-model failures', () => {
     const { kind } = classifyAgyFailure({ code: 1, stderr: 'ERROR: unknown model "g9-ultra"' });
     assert.equal(kind, 'model');
+  });
+
+  it('says to choose a model when agy has none to run on', () => {
+    const { kind, message } = classifyAgyFailure({
+      code: 3,
+      stderr: 'failed to construct executor: plan model not specified; you must specify a valid model',
+    });
+    assert.equal(kind, 'model');
+    assert.match(message, /ANTIGRAVITY_MODEL/);
+    assert.match(message, /plan model not specified/);
+    assert.doesNotMatch(message, /check the sign-in/);
+  });
+
+  it('quotes agy\'s stderr when the result error is only a headline', () => {
+    const { kind, message } = classifyAgyFailure({
+      code: 3,
+      error: 'Agent execution terminated due to error.',
+      stderr: 'failed to construct executor: plan model not specified; you must specify a valid model',
+    });
+    assert.equal(kind, 'model');
+    assert.match(message, /terminated due to error/);
+    assert.match(message, /plan model not specified/);
+  });
+
+  it('does not take another "model not specified" log line for this failure', () => {
+    const { kind } = classifyAgyFailure({
+      code: 1, stderr: 'subagent model not specified, using default\nprint-timeout exceeded',
+    });
+    assert.equal(kind, 'timeout');
   });
 
   it('classifies the real agy 1.1.17 string-error payload with empty stderr', () => {

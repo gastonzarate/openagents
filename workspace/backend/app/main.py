@@ -7,6 +7,7 @@ A workspace is an ONM network with workspace-specific mods loaded.
 
 import asyncio
 import logging
+import re
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -19,13 +20,31 @@ from sqlalchemy import text
 from sqlalchemy.exc import OperationalError, SQLAlchemyError, TimeoutError as PoolTimeoutError
 
 from app.config import config
+from app.services.routine_backoff import ROUTINE_STUCK_MS
 # Registers the commit hooks that invalidate cached permission results; it must
 # load before any request can write permission rows.
 import app.services.permission_cache  # noqa: E402,F401
-from app.routers import web_projects, reactions, agent_services, account, agent_profile, app_version, approvals, auth, briefs, browser, campaign, pilot, cloud_agents, devices, hosted_agents, events, feedback, fetch, files, grants, groups, integrations, invites, issues, knowledge, model_access, network, nodes, notifications, onboarding, read_state, registry, routines, search, shares, sharing, tasks, thread_access, timers, todos, watches, workflows, workspaces
+from app.routers import public_profiles
+from app.routers import imported_sessions, live_previews, personal_settings, hub, mcp, oauth, public_shares, web_projects, reactions, agent_services, account, agent_profile, app_version, approvals, auth, briefs, browser, cloud_agents, devices, hosted_agents, events, feedback, fetch, files, grants, groups, integrations, invites, issues, knowledge, model_access, network, nodes, notifications, onboarding, read_state, registry, routines, search, shares, sharing, tasks, thread_access, timers, todos, watches, workflows, workspaces
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+class _StreamShutdownFilter(logging.Filter):
+    """Live/agent streams last minutes; when a worker recycles itself
+    (--limit-max-requests) uvicorn cancels them after the graceful-shutdown
+    timeout and logs "Exception in ASGI application" with a CancelledError.
+    Clients reconnect and catch up, so that is expected, not an error."""
+
+    def filter(self, record):
+        exc = record.exc_info[1] if record.exc_info else None
+        if isinstance(exc, asyncio.CancelledError) and "graceful shutdown" in str(exc):
+            return False
+        return True
+
+
+logging.getLogger("uvicorn.error").addFilter(_StreamShutdownFilter())
 
 
 # Background timer-loop cadence. Time-sensitive firing (timers/routines)
@@ -33,11 +52,6 @@ logger = logging.getLogger(__name__)
 # never hold a pooled DB connection — or block the event loop — every 10s.
 TIMER_LOOP_INTERVAL_SECONDS = 10
 MAINTENANCE_EVERY_N_CYCLES = 30  # ~5 minutes
-
-# A routine whose previous fire hasn't produced an answer within this window
-# is treated as stuck (e.g. crashed adapter) and allowed to re-fire so the
-# routine can recover, rather than being skipped forever.
-ROUTINE_STUCK_MS = 30 * 60 * 1000  # 30 minutes
 
 
 def _run_maintenance():
@@ -215,6 +229,7 @@ async def _fire_due_in_thread():
                 "name": r.name,
                 "message": r.message,
                 "context": r.context,
+                "source_channel": r.source_channel_name,
                 "created_by": r.created_by,
                 "workspace_id": r.workspace_id,
                 "next_fire": _compute_next_fires_at(
@@ -346,6 +361,17 @@ async def _fire_due_in_thread():
                 if r_context:
                     content = f"**Routine Context for \"{r_name}\"**\n\n{r_context}\n\n---\n\n{content}"
 
+                if rt["source_channel"]:
+                    content += (
+                        f"\n\nSource conversation: {rt['source_channel']}. "
+                        "Read recent messages there with workspace_get_history (or the workspace history API) "
+                        "before starting, and incorporate relevant team corrections to this task. "
+                        "Save agreed corrections with workspace_update_routine so future runs retain them. "
+                        "Keep ordinary check results in this background run. "
+                        "If a meaningful result, approval, or login is needed, send one concise "
+                        "message to the source conversation using workspace messaging. "
+                        "Use workspace_list_routines and workspace_update_routine when the team changes the instructions."
+                    )
                 fire_event = Event(
                     type="workspace.message.posted",
                     source="system:routine",
@@ -353,6 +379,9 @@ async def _fire_due_in_thread():
                     payload={
                         "content": content,
                         "message_type": "chat",
+                        "routine_id": routine_id,
+                        "routine_agent": agent_name,
+                        "source_channel": rt["source_channel"],
                     },
                     metadata={"target_agents": [agent_name]},
                 )
@@ -505,6 +534,10 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # A download started before the file list has the file falls back to the
+    # name the files endpoint sends; cross-origin, the browser hides it unless
+    # it is exposed.
+    expose_headers=["Content-Disposition"],
 )
 
 # GZip — Compresses all responses above `minimum_size` bytes when the
@@ -620,6 +653,51 @@ from app.request_auth import RequestAuthMiddleware
 app.add_middleware(RequestAuthMiddleware)
 
 
+class ShareHostGuardMiddleware:
+    """On the share domain (SHARE_CONTENT_HOST) serve public links and health
+    checks, nothing else. That domain shows what strangers made; the rest of
+    the API must not answer there, or it would be a second address for
+    sign-in, tokens and everything else (app/routers/public_shares.py).
+
+    Its short addresses map onto the public share routes:
+      /<token>                -> the viewer page
+      /<token>/raw            -> the media the viewer embeds
+      /<token>/download       -> the snapshot as a download
+      /<token>/assets/<n>     -> an image a shared document embeds
+      /v1/public/shares/<token>/site/...  shared web pages, as they are
+    """
+
+    _ALLOWED = ("/health", "/ready")
+    _TOKEN = re.compile(r"^/([A-Za-z0-9_-]{16,64})(/raw|/download|/assets/\d+)?/?$")
+    _TARGET = {None: "view", "/raw": "raw", "/download": "content"}
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        host = config.SHARE_CONTENT_HOST
+        if scope["type"] == "http" and host:
+            raw = next((v.decode("latin-1") for k, v in scope.get("headers", []) if k.lower() == b"host"), "")
+            if raw.split(":")[0].lower() == host:
+                path = scope.get("path", "")
+                short = self._TOKEN.match(path)
+                if short:
+                    token, rest = short.group(1), short.group(2)
+                    target = rest[1:] if rest and rest.startswith("/assets/") else self._TARGET[rest]
+                    path = f"/v1/public/shares/{token}/{target}"
+                    scope = {**scope, "path": path, "raw_path": path.encode()}
+                elif not (path.startswith("/v1/public/shares/") and "/site/" in path) and path not in self._ALLOWED:
+                    await send({"type": "http.response.start", "status": 404,
+                                "headers": [(b"content-type", b"text/plain"), (b"referrer-policy", b"no-referrer")]})
+                    await send({"type": "http.response.body", "body": b"Not found"})
+                    return
+        await self.app(scope, receive, send)
+
+
+# Added last, so it runs first: nothing else answers on the share domain.
+app.add_middleware(ShareHostGuardMiddleware)
+
+
 # Log Pydantic validation failures with the offending body so we can
 # debug client/server schema drift from CloudWatch instead of guessing
 # from a bare 422. Triggered any time FastAPI rejects a request body
@@ -646,8 +724,12 @@ async def _log_validation_errors(request: Request, exc: RequestValidationError):
 
 # Routers
 app.include_router(reactions.router)
+app.include_router(hub.router)
+app.include_router(mcp.router)
+app.include_router(oauth.router)
 app.include_router(agent_services.router)
 app.include_router(account.router)
+app.include_router(public_profiles.router)
 app.include_router(app_version.router)
 app.include_router(approvals.router)
 app.include_router(sharing.router)
@@ -657,8 +739,6 @@ app.include_router(thread_access.router)
 app.include_router(agent_profile.router)
 app.include_router(briefs.router)
 app.include_router(auth.router)
-app.include_router(campaign.router)
-app.include_router(pilot.router)
 app.include_router(browser.router)
 app.include_router(cloud_agents.router)
 app.include_router(hosted_agents.router)
@@ -667,7 +747,11 @@ app.include_router(events.router)
 app.include_router(feedback.router)
 app.include_router(fetch.router)
 app.include_router(files.router)
+app.include_router(public_shares.router)
+app.include_router(personal_settings.router)
+app.include_router(imported_sessions.router)
 app.include_router(web_projects.router)
+app.include_router(live_previews.router)
 app.include_router(integrations.router)
 app.include_router(invites.router)
 app.include_router(knowledge.router)
@@ -746,3 +830,10 @@ async def network_manifest():
         "capabilities": ["channels", "files", "events", "presence"],
         "mods": ["messaging", "file_storage", "browser"],
     }
+
+
+# Keep last: exact-path routing shortcut (see app/route_index.py). Routes added
+# later are picked up automatically; behaviour matches Starlette's own matching.
+from app.route_index import install_static_route_index  # noqa: E402
+
+install_static_route_index(app)

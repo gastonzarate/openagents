@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 PROVIDER = "acenta"
 _AGENTS_PATH = "/api/integrations/openagents/agents"
+_USAGE_PATH = "/api/integrations/openagents/usage"
 
 
 class ProviderError(Exception):
@@ -43,11 +44,11 @@ def provider_info() -> dict:
     }
 
 
-def _request(method: str, path: str, **kwargs) -> dict:
+def _request(method: str, path: str, *, base: str = _AGENTS_PATH, **kwargs) -> dict:
     try:
         response = httpx.request(
             method,
-            config.ACENTA_API_URL.rstrip("/") + _AGENTS_PATH + path,
+            config.ACENTA_API_URL.rstrip("/") + base + path,
             headers={"Authorization": f"Bearer {config.ACENTA_INTEGRATION_SECRET}"},
             timeout=20,
             **kwargs,
@@ -84,18 +85,53 @@ def launch(*, request_key: str, name: str, subject: str, email: str, display_nam
     })
 
 
+def list_for_user(*, subject: str, email: str, workspace_id: str) -> dict:
+    """The user's Acenta agents (same OpenAgents identity, else same email)."""
+    return _request("GET", "", params={"subject": subject, "email": email, "workspace_id": workspace_id})
+
+
+def usage_for_user(*, subject: str, email: str) -> dict:
+    """The user's Acenta balance and this month's spend. Pass an email only once it is
+    verified: Acenta also matches accounts by email, and a balance is not for anyone
+    who merely typed that address."""
+    return _request("GET", "", base=_USAGE_PATH, params={"subject": subject, "email": email})
+
+
+def connect(*, external_id: str, subject: str, email: str, workspace, token: str, channel: str = "general") -> dict:
+    """Add one of the user's existing Acenta agents to this workspace over a connection we minted."""
+    return _request("POST", f"/{external_id}/workspaces", json={
+        "user": {"subject": subject, "email": email},
+        "workspace": {"id": str(workspace.id), "slug": workspace.slug or "", "name": workspace.name,
+                      "token": token, "channel": channel},
+    })
+
+
+def _disconnect(hosted: HostedAgent) -> None:
+    try:
+        # The owner's email identifies their Acenta account (subject unknown here).
+        _request("DELETE", f"/{hosted.external_id}/workspaces/{hosted.workspace_id}",
+                 params={"subject": hosted.owner_email, "email": hosted.owner_email})
+    except ProviderError as error:
+        if error.status != 404:  # already disconnected on Acenta's side
+            raise
+
+
 def status(hosted: HostedAgent) -> dict:
     return _request("GET", f"/{hosted.external_id}", params={"workspace_id": str(hosted.workspace_id)})
 
 
 def apply_state(hosted: HostedAgent, result: dict) -> None:
-    """Mirror Acenta's state: a box waiting for payment needs the owner on Acenta."""
-    if result.get("state") == "awaiting_payment" and result.get("launch_url"):
+    """A completed checkout is followed by provisioning and a Workspace join."""
+    state = result.get("state")
+    hosted.setup_url = result.get("launch_url") if state == "awaiting_payment" else None
+    if hosted.setup_url:
         hosted.status = "setup"
-        hosted.setup_url = result["launch_url"]
-    else:
+    elif state == "ready" and result.get("workspace_connected"):
         hosted.status = "active"
-        hosted.setup_url = None
+    elif state in ("error", "stopped", "stopping", "reconnecting"):
+        hosted.status = "attention" if state == "error" else "offline"
+    else:
+        hosted.status = "starting"
 
 
 def _terminate(hosted: HostedAgent) -> None:
@@ -126,7 +162,9 @@ def release(db, workspace_id, agent_name: str) -> Optional[HostedAgent]:
         if node is not None:
             db.delete(node)
         hosted.node_id = None
-    hosted.status = "terminating"
+    # An existing agent added from the owner's Acenta account only leaves this
+    # workspace; one launched here is terminated.
+    hosted.status = "unlinking" if hosted.status in ("linked", "unlinking") else "terminating"
     return hosted
 
 
@@ -140,11 +178,21 @@ def finish_termination(hosted_id: str) -> None:
     db = session_factory()
     try:
         hosted = db.get(HostedAgent, hosted_id)
-        if hosted is None or hosted.status != "terminating":
+        if hosted is None or hosted.status not in ("terminating", "unlinking"):
             return
         if hosted.external_id:
             try:
-                _terminate(hosted)
+                if hosted.status == "unlinking":
+                    _disconnect(hosted)
+                else:
+                    # An agent is only ended when this was its last workspace;
+                    # otherwise it just leaves this one and keeps working elsewhere.
+                    try:
+                        _disconnect(hosted)
+                    except ProviderError as error:
+                        if error.status != 409:
+                            raise
+                        _terminate(hosted)
             except ProviderError as error:
                 logger.warning("hosted_agents: terminate %s failed (%s); will retry", hosted_id, error.status)
                 return

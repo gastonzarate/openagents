@@ -4,9 +4,11 @@
 // no-stray-console-window default on Windows. See win-console.js.
 require('./win-console').installWindowsHideDefault();
 
+const path = require('path');
 const { AgentConnector, Daemon } = require('./index');
 const { hasCredentialMetadata, formatAuthGuidance } = require('./auth-guidance');
 const { AUTH_MODE_KEY, CLI_LOGIN, isCliLogin } = require('./env');
+const { loginCommandOf } = require('./agent-login');
 
 // ---------------------------------------------------------------------------
 // Arg parsing
@@ -202,7 +204,9 @@ async function cmdCreate(connector, flags, positional) {
   }
 
   try {
-    connector.addAgent({ name, type, role, path: flags.path || process.cwd() });
+    // Stored absolute: a relative --path is relative to this shell, and the
+    // daemon that later runs the agent has a different cwd.
+    connector.addAgent({ name, type, role, path: flags.path ? path.resolve(String(flags.path)) : process.cwd() });
 
     // Signal daemon to pick up the new agent
     try { connector.sendDaemonCommand('reload'); } catch {}
@@ -386,6 +390,25 @@ async function cmdRuntimes(connector, flags) {
       // which judges the type again with its agents' env, said Ready. Judge it
       // the way the daemon launches it: a type is ready when one of its agents
       // is.
+      //
+      // That key is that agent's alone: a new agent of the type does not get
+      // it. `typeReady` keeps the type's own answer (<type>.env, this
+      // process's environment, the CLI's sign-in) for the add form, which
+      // otherwise read Ready and added an agent with no key at all.
+      const typeReady = !!h.ready;
+      // Whether the CLI itself is signed in on this device, keys aside: what an
+      // agent added on "the account signed in on the device" runs on, the add
+      // form's only choice besides a key. Null for a type with no sign-in. A
+      // type ready on a key never said whether it is signed in as well, so
+      // only that case is asked again, with keys not counting.
+      let signedIn = null;
+      if (loginCommandOf(e)) {
+        if (!h.installed || !h.ready) signedIn = false;
+        else if (h.auth_mode === 'cli_login') signedIn = true;
+        else {
+          try { signedIn = !!connector.healthCheck(e.name, { cliLogin: true }).ready; } catch { signedIn = false; }
+        }
+      }
       let agentEnv = null;
       if (h.installed && !h.ready) {
         for (const a of agents) {
@@ -417,6 +440,8 @@ async function cmdRuntimes(connector, flags) {
         type: e.name,
         installed: !!h.installed,
         ready: !!h.ready,
+        typeReady,
+        signedIn,
         version: h.version || null,
         reason: h.reason || null,
         message: h.message || null,
@@ -594,19 +619,7 @@ function connectKnownWorkspace(connector, name, ref, connectionId) {
   }
 }
 
-/**
- * Browser URL of a workspace, matching the TUI's convention: a localhost/dev
- * endpoint serves its own web app; everything else lives on the hosted
- * dashboard. This is what a freshly paired user actually needs next — NOT
- * another CLI command.
- */
-function workspaceWebUrl(slug, endpoint) {
-  const ep = String(endpoint || '');
-  const isLocal = ep.includes('localhost') || ep.includes('127.0.0.1');
-  return isLocal
-    ? `${ep.replace(/\/+$/, '')}/${slug}`
-    : `https://workspace.openagents.org/${slug}`;
-}
+const { workspaceWebUrl, pairDevice } = require('./join');
 
 /**
  * `agn device <connect|status>` — pair this device (formerly "node") to a
@@ -652,40 +665,7 @@ async function cmdNode(connector, flags, positional) {
 
     print('Connecting this device to your workspace...');
     try {
-      const res = await connector.redeemNodePairingCode(code, info);
-      // A code always redeems against ONE workspace; if that workspace is one
-      // this device already belongs to, this is a re-pair, not a new pairing.
-      // recordPairing below still runs — it refreshes the (possibly rotated)
-      // credential in place — but the user should hear "already paired", not
-      // a duplicate "connected".
-      const alreadyPaired = priorPairings.some(
-        (p) => p.node_id === res.nodeId,
-      );
-      // recordPairing, not saveNode: this device can be a node in several
-      // workspaces at once, and a bare save would drop the others' pairings.
-      // Freeze legacy bindings before another owner adds a connection here.
-      const prior = priorPairings.filter((p) => p.workspace_id === res.workspaceId);
-      if (prior.length === 1) for (const agent of connector.config.getAgents()) {
-        if (!agent.node_id && (agent.network === prior[0].workspace_slug || agent.network === prior[0].workspace_id))
-          connector.config.updateAgent(agent.name, { node_id: prior[0].node_id });
-      }
-      nodeCfg.recordPairing(info.nodeKey, {
-        node_id: res.nodeId,
-        owner_email: res.ownerEmail,
-        workspace_id: res.workspaceId,
-        workspace_slug: res.workspaceSlug,
-        workspace_name: res.workspaceName,
-        endpoint: connector.workspace.endpoint,
-        token: res.token,
-      });
-      // Register the workspace locally so agents created on this node can use it.
-      connector.config.addNetwork({
-        id: res.workspaceId,
-        slug: res.workspaceSlug,
-        name: res.workspaceName,
-        endpoint: connector.workspace.endpoint,
-        token: res.token,
-      });
+      const { res, alreadyPaired } = await pairDevice(connector, code, info, priorPairings);
       if (alreadyPaired) {
         print(`Already paired with '${res.workspaceName}' (${res.workspaceSlug}) — refreshed this device's credential.`);
       } else {
@@ -735,6 +715,20 @@ async function cmdNode(connector, flags, positional) {
 
   print('Usage: agn device <connect|status> [pairing-code]   (alias: agn node)');
   process.exitCode = 1;
+}
+
+/**
+ * `agn join <pairing-code>` — run from inside an agent (Claude Code, Codex,
+ * ...): connect that agent to the workspace. See join.js.
+ */
+async function cmdJoin(connector, flags, positional) {
+  const { join } = require('./join');
+  process.exitCode = await join({
+    code: positional[0] || flags.code,
+    flags: { ...flags, autostart: flags['no-autostart'] ? false : flags.autostart },
+    connector,
+    print,
+  });
 }
 
 async function cmdDisconnect(connector, _flags, positional) {
@@ -944,6 +938,24 @@ async function cmdToolMode(connector, _flags, positional) {
   }
 }
 
+async function cmdJam(flags, positional) {
+  const jam = require('./jam-setup');
+  const action = positional[0] || 'setup';
+  if (action === 'remove') {
+    const { removed } = jam.remove();
+    if (!removed.length) { print('The OpenAgents Jam skill is not installed.'); return; }
+    for (const r of removed) print(`Removed the skill from ${r.agent} (${r.folder})`);
+    return;
+  }
+  if (action !== 'setup') { print('Usage: agn jam [setup|remove] [--endpoint <url>]'); process.exitCode = 1; return; }
+  const endpoint = flags.endpoint || process.env.OPENAGENTS_ENDPOINT || jam.DEFAULT_ENDPOINT;
+  const { installed, fromServer } = await jam.setup({ endpoint });
+  for (const i of installed) print(`Installed the OpenAgents Jam skill for ${i.agent}: ${i.file}`);
+  if (!fromServer) print(`(Couldn't reach ${endpoint}; installed the built-in copy, which points at the same address.)`);
+  print('');
+  print('Now, in Claude Code (or another agent above), say "start a jam" or type /openagents-jam.');
+}
+
 async function cmdSkills(connector, _flags, positional) {
   const { SKILL_CATALOG, getSkillDefaults } = require('./skill-catalog');
   const toggleable = SKILL_CATALOG.filter(s => s.toggleable);
@@ -1047,16 +1059,24 @@ async function cmdTestLLM(connector, _flags, positional) {
 
 async function cmdProbe(connector, flags, positional) {
   const target = positional[0];
-  if (!target) { print('Usage: agn probe <type|agent> [--json]'); return; }
+  if (!target) { print('Usage: agn probe <type|agent> [--json] [--sign-in]'); return; }
 
   // Accept an agent name — probe its type on that agent's own env, so a
   // signed-in agent is tested on its sign-in rather than the type's key.
+  // --sign-in (as for `agn models`): the target is a type, tested on the
+  // device's own CLI sign-in with no key at all. A credentials file on disk
+  // is not a working sign-in: `claude auth status` and `codex login status`
+  // both say "logged in" for one that can no longer be renewed.
   let type = target;
   let agentEnv;
-  try {
-    const agent = connector.config.getAgent(target);
-    if (agent) { type = agent.type || 'openclaw'; agentEnv = agent.env || {}; }
-  } catch {}
+  if (flags && flags['sign-in']) {
+    agentEnv = { [AUTH_MODE_KEY]: CLI_LOGIN };
+  } else {
+    try {
+      const agent = connector.config.getAgent(target);
+      if (agent) { type = agent.type || 'openclaw'; agentEnv = agent.env || {}; }
+    } catch {}
+  }
 
   const result = await connector.probeAgentType(type, { agentEnv });
   // The daemon probes by agent name: a name that is neither an agent here nor
@@ -1102,11 +1122,13 @@ async function cmdLogin(connector, flags, positional) {
   // A type first: the first agent of a type is often named after it.
   let type = target;
   let entry = connector.registry.getEntry(target);
+  let agentEnv = null;
   if (!entry) {
     const agent = connector.config.getAgent(target);
     if (agent) {
       type = agent.type || 'openclaw';
       entry = connector.registry.getEntry(type);
+      agentEnv = agent.env || {};
     }
   }
   if (!entry) {
@@ -1115,7 +1137,7 @@ async function cmdLogin(connector, flags, positional) {
     return;
   }
   const label = entry.label || type;
-  const { loginPlan } = require('./agent-login');
+  const { loginPlan, loginEnvFor, loginInstructions } = require('./agent-login');
   const plan = loginPlan(entry);
   if (!plan) {
     print(`${label} has no sign-in of its own. Give it an API key instead, in the workspace or with: agn env ${type} --set <KEY>=<value>`);
@@ -1141,6 +1163,21 @@ async function cmdLogin(connector, flags, positional) {
   if (!process.stdin.isTTY) {
     print('Warning: this is not an interactive terminal. The sign-in may need one to take input; if it stalls, run this command in a terminal.');
   }
+  // The site the agent runs on, so the session the sign-in leaves is one it
+  // can use (CodeBuddy's region). The agent's own env first, then its type's,
+  // then — for a type — what the agents of that type agree on.
+  let typeEnv = {};
+  try { typeEnv = connector.getAgentEnv(type) || {}; } catch {}
+  let siblingEnvs = [];
+  if (!agentEnv) {
+    try {
+      siblingEnvs = (connector.config.getAgents() || [])
+        .filter((a) => (a.type || 'openclaw') === type)
+        .map((a) => ({ ...typeEnv, ...(a.env || {}) }));
+    } catch {}
+  }
+  const loginEnv = loginEnvFor(type, [agentEnv, typeEnv], siblingEnvs);
+  for (const line of loginInstructions(type, loginEnv)) print(line);
   print('');
   // The CLI owns the terminal until it is done. Ctrl+C reaches it too, and it
   // decides what that means; this process waits to report the result.
@@ -1151,7 +1188,7 @@ async function cmdLogin(connector, flags, positional) {
     try {
       child = spawn(shell ? `"${bin}"` : bin, plan.args, {
         stdio: 'inherit',
-        env: getEnhancedEnv(),
+        env: { ...getEnhancedEnv(), ...loginEnv },
         shell,
       });
     } catch (e) {
@@ -1167,7 +1204,11 @@ async function cmdLogin(connector, flags, positional) {
   // The CLI's word is not enough (some exit 0 on a cancelled login): ask the
   // same readiness check the daemon uses, with keys not counting.
   let ready = false;
-  try { ready = !!connector.installer.healthCheck(type, { cliLogin: true }).ready; } catch {}
+  // On the agent's env where there is one, so a session for the other site
+  // does not count (CodeBuddy).
+  try {
+    ready = !!connector.installer.healthCheck(type, agentEnv ? { cliLogin: true, agentEnv } : { cliLogin: true }).ready;
+  } catch {}
   // Have a running daemon re-detect and report, so the workspace updates now.
   try { connector.sendDaemonCommand('detect'); } catch {}
   print('');
@@ -1282,14 +1323,18 @@ Commands:
   runtimes                    List installed runtimes
   device connect <code>       Pair this device (formerly "node") to a workspace with a pairing code
   device status               Show the workspaces this device is paired with (alias: node)
+  join <code>                 Run from inside Claude Code, Codex, ...: connect that agent to a workspace
+                              [--name <agent-name>] [--type <type>] [--path <dir>] [--no-autostart]
   connect <agent> <token>     Connect agent to workspace (or --workspace <slug> for a paired one)
   disconnect <agent>          Disconnect agent from workspace
   env <type> [--set K=V]      View/set env vars for agent type
   skills [agent] [action]     Manage agent skills (enable/disable)
+  jam setup [--endpoint URL]  Install the OpenAgents Jam skill: then say "start a jam" in Claude Code
+  jam remove                  Remove the OpenAgents Jam skill
   tool-mode [agent] [mode]    View/set tool mode (mcp or skills)
   autostart [--disable]       Enable/disable auto-start on login
   test-llm <type>             Test LLM connection
-  probe <type|agent> [--json] Smoke-test an agent (tiny end-to-end prompt)
+  probe <type|agent> [--json] [--sign-in] Smoke-test an agent (tiny end-to-end prompt)
   models <type|agent> [--json] List the models the agent's CLI offers its signed-in account
                               (--sign-in: a type, on the device's own sign-in)
   logs [agent] [--lines N]    View daemon logs
@@ -1327,6 +1372,8 @@ async function main() {
     (cmd === 'up' && flags.foreground) ||
     cmd === 'tui' ||
     cmd === 'update' ||
+    // npx …@latest join: already the newest, and its output is read by an agent
+    cmd === 'join' ||
     flags['no-update-check'] ||
     process.env.OPENAGENTS_SKIP_UPDATE_CHECK === '1' ||
     (cmd === 'status' && process.argv.length <= 2 && process.stdin.isTTY);
@@ -1371,6 +1418,7 @@ async function main() {
     search: () => cmdSearch(connector, flags, positional),
     runtimes: () => cmdRuntimes(connector, flags),
     connect: () => cmdConnect(connector, flags, positional),
+    join: () => cmdJoin(connector, flags, positional),
     device: () => cmdNode(connector, flags, positional),
     devices: () => cmdNode(connector, flags, positional),
     node: () => cmdNode(connector, flags, positional),     // legacy spelling
@@ -1381,6 +1429,7 @@ async function main() {
     workspace: () => cmdWorkspace(connector, flags, positional),
     env: () => cmdEnv(connector, flags, positional),
     skills: () => cmdSkills(connector, flags, positional),
+    jam: () => cmdJam(flags, positional),
     'tool-mode': () => cmdToolMode(connector, flags, positional),
     'test-llm': () => cmdTestLLM(connector, flags, positional),
     probe: () => cmdProbe(connector, flags, positional),
@@ -1403,7 +1452,7 @@ async function main() {
       // registers the tools, and in execute mode --dangerously-skip-permissions
       // makes the allowlist a suggestion, not a boundary.
       const disabledModules = disabledModulesFromFlags(flags);
-      runMcpServer({ workspaceId, channelName, agentName, endpoint, token, disabledModules });
+      runMcpServer({ workspaceId, channelName, agentName, endpoint, token, disabledModules, contextFile: flags['context-file'] || null });
     },
   };
 

@@ -21,13 +21,15 @@ const { execSync } = require('child_process');
 // spawn() here is the WSL bridge from ../wsl: same signature as
 // child_process.spawn, and a straight pass-through unless the resolved CLI
 // lives on the other side of the Windows/WSL boundary.
-const { spawn, resolveWslBinary } = require('../wsl');
+const { spawn, resolveWslBinary, isWslBinary } = require('../wsl');
 
 const BaseAdapter = require('./base');
 const { whereBinary } = require('../paths');
 const { formatAttachmentsForPrompt, SESSION_DEFAULT_RE, generateSessionTitle } = require('./utils');
 const { buildClaudeSystemPrompt } = require('./workspace-prompt');
 const {
+  agyPromptFitsArgv,
+  agyStdinMessage,
   buildAgyArgv,
   parseAgyEvent,
   AgyRunState,
@@ -100,6 +102,29 @@ class AntigravityAdapter extends BaseAdapter {
         });
       }
     } catch {}
+  }
+
+  /**
+   * What a failure to start agy means. A spawn ENOENT names the binary even
+   * when the binary is there and the cwd is what is missing, and the bare
+   * errno was posted as "Error processing message: spawn …/agy ENOENT" on
+   * every message (daily errors dashboard, 2026-11-30). The folder is not
+   * made here: a missing one can be an unmounted drive, and a fresh empty
+   * folder in its place would hide that.
+   */
+  _spawnFailureMessage(e, bin) {
+    const spawnEnoent = e && e.code === 'ENOENT'
+      && (String(e.syscall || '').startsWith('spawn') || /^spawn\s/.test(String(e.message || '')));
+    // A WSL-side binary is checked by the bridge, not by a host path.
+    if (!spawnEnoent || isWslBinary(bin)) return `Error processing message: ${this._redact(e && e.message)}`;
+    const dir = this.workingDir;
+    if (dir && !(() => { try { return fs.statSync(dir).isDirectory(); } catch { return false; } })()) {
+      return `Antigravity CLI could not start: this agent's working directory does not exist (${dir}). Create it, or pick another folder in the agent's settings, then try again.`;
+    }
+    if (bin && fs.existsSync(bin)) {
+      return `Antigravity CLI could not start: ${bin} is there but this system could not run it: a broken install, a build for another system, or a script whose interpreter is not on PATH. Reinstalling it from OpenAgents Launcher (Agents → Antigravity) fixes the first two.`;
+    }
+    return 'Antigravity CLI could not start: the agy CLI is no longer installed on this device. Reinstall it from OpenAgents Launcher (Agents → Antigravity), then try again.';
   }
 
   _findAgyBinary() {
@@ -175,13 +200,16 @@ class AntigravityAdapter extends BaseAdapter {
     const env = this.agentEnv || process.env;
     const model = (env.ANTIGRAVITY_MODEL || env.AGY_MODEL || '').trim();
 
+    // Too long for a command line: send it over stdin instead.
+    const viaStdin = !agyPromptFitsArgv(fullPrompt);
     const args = buildAgyArgv({
       prompt: fullPrompt,
       model,
       conversationId: this._channelConversations[channelName],
       skipResume,
+      viaStdin,
     });
-    return { cmd: [agyBin, ...args] };
+    return { cmd: [agyBin, ...args], stdinPrompt: viaStdin ? fullPrompt : null };
   }
 
   async _handleMessage(msg) {
@@ -225,6 +253,7 @@ class AntigravityAdapter extends BaseAdapter {
     await this.sendStatus(msgChannel, 'thinking...');
 
     let cmd;
+    let stdinPrompt = null;
     const cleanEnv = { ...(this.agentEnv || process.env) };
 
     let _shouldRetry = false;
@@ -232,6 +261,7 @@ class AntigravityAdapter extends BaseAdapter {
       try {
         const built = this._buildAgyCmd(content, msgChannel, { skipResume: attempt > 0 });
         cmd = built.cmd;
+        stdinPrompt = built.stdinPrompt;
       } catch (e) {
         await this.sendError(msgChannel, e.message);
         return;
@@ -242,13 +272,21 @@ class AntigravityAdapter extends BaseAdapter {
 
       try {
         const proc = spawn(cmd[0], cmd.slice(1), {
-          stdio: ['ignore', 'pipe', 'pipe'],
+          stdio: [stdinPrompt ? 'pipe' : 'ignore', 'pipe', 'pipe'],
           env: cleanEnv,
           cwd: this.workingDir,
           detached: !IS_WINDOWS,
           windowsHide: true,
         });
         this._channelProcesses[msgChannel] = proc;
+        // One turn, then EOF. Streaming input is a multi-turn mode; should
+        // agy keep running after its result anyway, the run is over then and
+        // it is stopped (see processLine), which is not a failure.
+        let stoppedAfterResult = false;
+        if (stdinPrompt && proc.stdin) {
+          proc.stdin.on('error', () => {});
+          proc.stdin.end(agyStdinMessage(stdinPrompt));
+        }
 
         const run = new AgyRunState();
         let stderrBuf = '';
@@ -301,11 +339,19 @@ class AntigravityAdapter extends BaseAdapter {
                 try { await this.sendStatus(msgChannel, `${action.name} › ${action.preview}`); } catch {}
               }
               // 'result' is read from `run` after exit.
+              if (action.type === 'result' && stdinPrompt) {
+                setTimeout(() => {
+                  if (proc.exitCode !== null || proc.signalCode !== null) return;
+                  stoppedAfterResult = true;
+                  this._stopProcess(proc).catch(() => {});
+                }, 5000).unref();
+              }
             }
           };
 
-          proc.on('exit', async (code) => {
+          proc.on('exit', async (exitCode) => {
             if (timeoutTimer) clearInterval(timeoutTimer);
+            const code = stoppedAfterResult ? 0 : exitCode;
 
             try { await _pendingLines; } catch {}
 
@@ -371,7 +417,7 @@ class AntigravityAdapter extends BaseAdapter {
         });
       } catch (e) {
         this._log(`Error handling message: ${e.message}`);
-        await this.sendError(msgChannel, `Error processing message: ${this._redact(e.message)}`);
+        await this.sendError(msgChannel, this._spawnFailureMessage(e, cmd && cmd[0]));
         break;
       }
       if (!_shouldRetry) break;

@@ -1,11 +1,12 @@
 'use client';
 import { useEffect, useId, useState } from 'react';
-import { CircleDot, Link2, ChevronRight } from 'lucide-react';
+import { CircleDot } from 'lucide-react';
 import { useWorkspace } from '@/lib/workspace-context';
 import { workspaceApi } from '@/lib/api';
 import { useT } from '@/lib/i18n';
 import type { WorkspaceIssue } from '@/lib/types';
 import { Button } from '@/components/ui/button';
+import { Field, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { AttachmentPicker } from '@/components/tasks/new-task-dialog';
 import { IssueAssigneePicker } from './issue-assignee-picker';
@@ -19,37 +20,38 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/responsive-dialog';
-import { cn } from '@/lib/utils';
-import { ErrorNotice, errorMessage, selectClass } from './issue-ui';
+import { ErrorNotice, errorMessage } from './issue-ui';
 
 export function IssueEditor({
   open,
   onOpenChange,
   issue,
   onSaved,
+  boardId,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   issue?: WorkspaceIssue;
+  /** Board a new issue is filed on (default: Team issues). */
+  boardId?: string;
   onSaved: (issue: WorkspaceIssue) => void;
 }) {
   const t = useT();
   const descriptionId = useId();
-  const { currentUser, sessions } = useWorkspace();
+  const assigneeId = useId();
+  const { currentUser } = useWorkspace();
   const mentions = useIssueMentions(issue);
   const [title, setTitle] = useState(issue?.title ?? '');
   const [description, setDescription] = useState(issue?.description ?? '');
   const [assignee, setAssignee] = useState('');
   const [fileIds, setFileIds] = useState<string[]>([]);
   const [uploading, setUploading] = useState(false);
-  const [channel, setChannel] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   useEffect(() => {
     if (open) {
       setTitle(issue?.title ?? '');
       setDescription(issue?.description ?? '');
-      setChannel('');
       setAssignee(issue?.assignee ?? '');
       setFileIds(issue?.file_ids ?? []);
       setUploading(false);
@@ -74,7 +76,7 @@ export function IssueEditor({
         : await workspaceApi.createIssue({
             ...input,
             assignee: assignee || null,
-            ...(channel ? { channel_name: channel } : {}),
+            ...(boardId ? { board_id: boardId } : {}),
           });
       onSaved(result);
     } catch (e) {
@@ -91,15 +93,15 @@ export function IssueEditor({
         if (!busy) onOpenChange(value);
       }}
     >
-      <DialogContent className="max-w-[620px]">
-        <DialogHeader className="border-b border-border/60 pb-4">
+      <DialogContent className="sm:max-w-xl">
+        <DialogHeader className="border-b">
           <DialogTitle className="flex items-center gap-2 text-sm font-medium">
             <CircleDot className="size-4 text-muted-foreground" />
             {t(issue ? 'issues.editIssue' : 'issues.newIssue')}
           </DialogTitle>
         </DialogHeader>
         <form onSubmit={save} className="flex min-h-0 flex-1 flex-col">
-          <DialogBody className="space-y-5 py-5">
+          <DialogBody className="flex flex-col gap-5">
             <label className="block">
               <span className="sr-only">{t('issues.title')}</span>
               <Input
@@ -126,55 +128,23 @@ export function IssueEditor({
                 maxLength={50000}
                 onValueChange={setDescription}
                 placeholder={t('issues.descriptionPlaceholder')}
-                className="min-h-44 resize-y rounded-none border-0 px-0 text-[13px] leading-6 shadow-none focus-visible:ring-0"
+                className="min-h-44 resize-y rounded-none border-0 px-0 text-sm leading-6 shadow-none focus-visible:ring-0"
               />
             </div>
             {!issue && (
-              <div className="space-y-3 border-t border-border/60 pt-4">
-                <div className="space-y-2">
-                  <p className="text-xs font-medium text-muted-foreground">{t('issues.assignee')}</p>
-                  <IssueAssigneePicker value={assignee} onChange={setAssignee} disabled={busy} choices={[
-                    ...mentions.filter(m => m.kind === 'human').map(m => ({ id: m.source, name: m.name })),
-                  ]} />
-                </div>
-              </div>
+              <Field className="border-t border-border/60 pt-4">
+                <FieldLabel htmlFor={assigneeId}>{t('issues.assignee')}</FieldLabel>
+                <IssueAssigneePicker id={assigneeId} value={assignee} onChange={setAssignee} disabled={busy} choices={[
+                  ...mentions.filter(m => m.kind === 'human').map(m => ({ id: m.source, name: m.name })),
+                ]} />
+              </Field>
             )}
             <AttachmentPicker value={fileIds} onChange={setFileIds} disabled={busy} onUploadingChange={setUploading} />
-            <p className="text-[11px] text-muted-foreground">{t('issues.attachmentAudience')}</p>
-            {!issue && sessions.length > 0 && (
-              <details className="group/link border-t border-border/60 pt-4">
-                <summary className="flex cursor-pointer list-none items-center gap-2 text-xs text-muted-foreground [&::-webkit-details-marker]:hidden">
-                  <Link2 className="size-3.5" />
-                  {t('issues.sourceThread')}
-                  <ChevronRight className="ml-auto size-3 transition-transform group-open/link:rotate-90" />
-                </summary>
-                <select
-                  disabled={busy}
-                  aria-label={t('issues.sourceThread')}
-                  className={cn(selectClass, 'mt-3 w-full text-xs')}
-                  value={channel}
-                  onChange={(e) => setChannel(e.target.value)}
-                >
-                  <option value="">{t('issues.noThread')}</option>
-                  {sessions
-                    .filter(
-                      (s) =>
-                        s.status !== 'deleted' &&
-                        !s.sessionId.startsWith('task:') &&
-                        !s.sessionId.startsWith('routine:'),
-                    )
-                    .map((s) => (
-                      <option key={s.sessionId} value={s.sessionId}>
-                        {s.title || s.sessionId}
-                      </option>
-                    ))}
-                </select>
-              </details>
-            )}
+            <p className="text-xs text-muted-foreground">{t('issues.attachmentAudience')}</p>
             {error && <ErrorNotice message={error} />}
           </DialogBody>
-          <DialogFooter className="items-center border-t border-border/60 bg-muted/15 py-4 sm:justify-between">
-            <p className="hidden text-[11px] text-muted-foreground sm:block">
+          <DialogFooter className="items-center sm:justify-between">
+            <p className="hidden text-xs text-muted-foreground sm:block">
               {t(issue ? 'issues.editHint' : 'issues.createHint')}
             </p>
             <div className="flex w-full justify-end gap-2 sm:w-auto">
@@ -189,7 +159,6 @@ export function IssueEditor({
               </Button>
               <Button
                 size="sm"
-                variant="mono"
                 type="submit"
                 disabled={busy || uploading || !title.trim()}
               >
