@@ -19,7 +19,8 @@
  */
 const LABEL = /^([A-ZÁÉÍÓÚÑ][\p{L}\p{N} ()/·.-]{0,30}):\s*(.*)$/u;
 const BOLD_LINE = /^\*\*([^*]+)\*\*$/;
-const EVIDENCE = /\[ev ([^\]\n]+)\](?![([:])/g;
+// Not when already a link or a definition ("[ev 3]: <https://…>"); "[ev 3]: the plan…" is a mark.
+const EVIDENCE = /\[ev ([^\]\n]+)\](?![([]|:\s*<?[a-z][a-z0-9+.-]*:)/gi;
 const DEFINITION = /^\[ev (\d+)\]:\s*<?(https?:\/\/[^\s<>]+)>?(?:\s+"([^"]*)")?\s*$/;
 
 export const EVIDENCE_HREF = '#ev';

@@ -63,6 +63,7 @@ describe('approvalDetailsMarkdown', () => {
   it('leaves links and other brackets alone', () => {
     expect(approvalDetailsMarkdown('see [ev 1](https://x) and [docs]')).toBe('see [ev 1](https://x) and [docs]');
     expect(approvalDetailsMarkdown('a [ev 2]\n\n[ev 2]: <javascript:alert(1)>')).toBe('a [ev 2](#ev)\n\n[ev 2]: <javascript:alert(1)>');
+    expect(approvalDetailsMarkdown('el plan [ev 5898]: un sistema')).toBe('el plan [ev 5898](#ev): un sistema');
   });
 
   it('opens with a section without a leading rule', () => {
