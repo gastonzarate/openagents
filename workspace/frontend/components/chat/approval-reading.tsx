@@ -23,14 +23,14 @@ function plainText(children: ReactNode): string {
  */
 const components: Components = {
   h3: ({ children }) => (
-    <h3 className="mt-8 mb-3 text-xs font-semibold tracking-wider text-muted-foreground uppercase first:mt-0">{children}</h3>
+    <h3 className="mt-7 mb-2.5 text-xs font-semibold tracking-wider text-muted-foreground uppercase first:mt-0">{children}</h3>
   ),
-  h4: ({ children }) => <h4 className="mt-6 mb-2 text-lg font-semibold text-foreground first:mt-0">{children}</h4>,
-  p: ({ children }) => <p className="mb-4 leading-7 last:mb-0">{children}</p>,
-  ul: ({ children }) => <ul className="mb-4 ml-5 flex list-disc flex-col gap-1.5">{children}</ul>,
-  ol: ({ children }) => <ol className="mb-4 ml-5 flex list-decimal flex-col gap-1.5">{children}</ol>,
-  li: ({ children }) => <li className="pl-1 leading-7">{children}</li>,
-  hr: () => <Separator className="my-8" />,
+  h4: ({ children }) => <h4 className="mt-5 mb-1.5 text-base font-semibold text-foreground first:mt-0">{children}</h4>,
+  p: ({ children }) => <p className="mb-3 leading-relaxed last:mb-0">{children}</p>,
+  ul: ({ children }) => <ul className="mb-3 ml-5 flex list-disc flex-col gap-1">{children}</ul>,
+  ol: ({ children }) => <ol className="mb-3 ml-5 flex list-decimal flex-col gap-1">{children}</ol>,
+  li: ({ children }) => <li className="pl-1 leading-relaxed">{children}</li>,
+  hr: () => <Separator className="my-6" />,
   strong: ({ children }) => <strong className="font-semibold text-foreground">{children}</strong>,
   blockquote: ({ children }) => <blockquote className="mb-4 border-l-2 border-border pl-4 text-muted-foreground">{children}</blockquote>,
   a: ({ href, title, children }) => {
@@ -66,7 +66,7 @@ const components: Components = {
 
 export const ApprovalReading = memo(function ApprovalReading({ details }: { details: string }) {
   return (
-    <article className="mx-auto max-w-[68ch] text-[1.0625rem] text-foreground/90" data-testid="approval-reading">
+    <article className="max-w-[100ch] text-[0.9375rem] text-foreground/90" data-testid="approval-reading">
       <ReactMarkdown remarkPlugins={remarkPlugins} components={components}>
         {approvalDetailsMarkdown(details)}
       </ReactMarkdown>

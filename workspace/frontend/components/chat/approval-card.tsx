@@ -257,7 +257,7 @@ export function ApprovalCard({
       )}
       {approval.details && (
         <Dialog open={large} onOpenChange={setLarge}>
-          <DialogContent className="sm:max-w-3xl">
+          <DialogContent className="max-h-[92vh] sm:max-w-5xl">
             <DialogHeader>
               <DialogTitle className="text-lg leading-snug">{approval.action}</DialogTitle>
               <DialogDescription>{kindLabel} · {t('approvals.needs', { role: roleText })}</DialogDescription>
