@@ -1855,12 +1855,48 @@ def file_info(
 # GET /v1/files/{file_id} — download
 # ---------------------------------------------------------------------------
 
+_BYTE_RANGE = re.compile(r"^\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*$", re.IGNORECASE)
+_UNSATISFIABLE = object()
+
+
+def _byte_range(header: Optional[str], total: int):
+    """Parse a single-range ``Range: bytes=...`` header (RFC 9110 §14).
+
+    Returns ``(start, end)`` inclusive, ``_UNSATISFIABLE`` for a range that
+    starts past the end, or None to serve the whole file — no header, a
+    malformed one, another unit, or several ranges (a multipart/byteranges
+    body is not worth it: browsers ask for one range at a time).
+    """
+    if not header:
+        return None
+    match = _BYTE_RANGE.match(header)
+    if not match:
+        return None
+    first, last = match.groups()
+    if not first and not last:
+        return None
+    if not first:
+        # Suffix range: the last N bytes.
+        suffix = int(last)
+        if suffix == 0 or total == 0:
+            return _UNSATISFIABLE
+        return max(total - suffix, 0), total - 1
+    start = int(first)
+    end = int(last) if last else total - 1
+    if last and end < start:
+        return None
+    if start >= total:
+        return _UNSATISFIABLE
+    return start, min(end, total - 1)
+
+
 @router.get("/files/{file_id}")
 def download_file(
     file_id: str,
     token: Optional[str] = Query(None),
     x_workspace_token: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
+    range_header: Optional[str] = Header(None, alias="range"),
     db: Session = Depends(get_db),
 ):
     """
@@ -1922,16 +1958,39 @@ def download_file(
         f"filename*=UTF-8''{encoded}"
     )
 
+    headers = {
+        "Content-Disposition": disposition_header,
+        "Content-Length": str(len(data)),
+        # Never let the browser MIME-sniff a download into an executable
+        # type (e.g. sniff a "text/plain" file as HTML).
+        "X-Content-Type-Options": "nosniff",
+        # Safari / iOS will not play a <video> whose source does not answer
+        # Range requests with 206 Partial Content.
+        "Accept-Ranges": "bytes",
+    }
+    total = len(data)
+    byte_range = _byte_range(range_header, total)
+    if byte_range is _UNSATISFIABLE:
+        return Response(
+            status_code=416,
+            headers={"Content-Range": f"bytes */{total}", "Accept-Ranges": "bytes"},
+        )
+    if byte_range is not None:
+        start, end = byte_range
+        data = data[start:end + 1]
+        headers["Content-Length"] = str(len(data))
+        headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+        return Response(
+            content=data,
+            status_code=206,
+            media_type=record.content_type,
+            headers=headers,
+        )
+
     return Response(
         content=data,
         media_type=record.content_type,
-        headers={
-            "Content-Disposition": disposition_header,
-            "Content-Length": str(len(data)),
-            # Never let the browser MIME-sniff a download into an executable
-            # type (e.g. sniff a "text/plain" file as HTML).
-            "X-Content-Type-Options": "nosniff",
-        },
+        headers=headers,
     )
 
 
