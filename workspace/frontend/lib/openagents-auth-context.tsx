@@ -41,9 +41,10 @@ const OPENAGENTS_HOSTNAMES = [
     .split(',').map((h) => h.trim()).filter(Boolean),
 ];
 
-// Self-hosted behind Cloudflare Access (build-time): the person Access already
-// identified becomes the signed-in user, without Google/Firebase.
-const CLOUDFLARE_ACCESS = process.env.NEXT_PUBLIC_CF_ACCESS === '1';
+// Self-hosted behind Cloudflare Access (build-time): on that hostname the
+// person Access already identified becomes the signed-in user, without
+// Google/Firebase. Other hostnames (localhost) keep the normal sign-in.
+const CLOUDFLARE_ACCESS_HOSTNAME = process.env.NEXT_PUBLIC_CF_ACCESS_HOSTNAME || '';
 
 const OpenAgentsAuthContext = createContext<OpenAgentsAuthContextValue | null>(null);
 
@@ -92,7 +93,7 @@ export function OpenAgentsAuthProvider({ children }: { children: React.ReactNode
       restore(stored);
       return;
     }
-    if (CLOUDFLARE_ACCESS) {
+    if (CLOUDFLARE_ACCESS_HOSTNAME && hostname === CLOUDFLARE_ACCESS_HOSTNAME) {
       let cancelled = false;
       void exchangeCloudflareAccess().then((fresh) => {
         if (cancelled) return;
