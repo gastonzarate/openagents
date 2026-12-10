@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { Check, Lock, ShieldAlert, X } from 'lucide-react';
+import { Check, Lock, Maximize2, ShieldAlert, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -10,6 +10,9 @@ import { Badge } from '@/components/ui/badge';
 import { CodeBlock, CodeBlockContent } from '@/components/ui/code-block';
 import { Item, ItemActions, ItemContent, ItemDescription, ItemFooter, ItemMedia, ItemTitle } from '@/components/ui/item';
 import { Spinner } from '@/components/ui/spinner';
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { MarkdownContent } from '@/components/chat/markdown-content';
+import { approvalDetailsMarkdown } from '@/lib/approval-details';
 import { workspaceApi } from '@/lib/api';
 import { useWorkspace } from '@/lib/workspace-context';
 import { useTeamRoster } from '@/hooks/use-team-roster';
@@ -66,6 +69,7 @@ export function ApprovalCard({
   const [note, setNote] = useState('');
   const [showNote, setShowNote] = useState(false);
   const [busy, setBusy] = useState<Busy>(null);
+  const [large, setLarge] = useState(false);
 
   // Live status: pending list is the cheap signal; the record is the truth.
   const stillPending = pendingApprovals.some((a) => a.id === approval.id);
@@ -106,6 +110,7 @@ export function ApprovalCard({
     setApproval(fresh);
     setNote('');
     setShowNote(false);
+    setLarge(false);
     refreshApprovals().catch(() => {});
     onResolved?.(fresh);
   };
@@ -220,9 +225,15 @@ export function ApprovalCard({
       {hasFooter && (
         <ItemFooter className="flex-col items-stretch">
           {approval.details && (
-            <CodeBlock size="sm">
-              <CodeBlockContent wrap className="max-h-48">{approval.details}</CodeBlockContent>
-            </CodeBlock>
+            <>
+              <Button variant="ghost" size="xs" className="self-end text-muted-foreground" onClick={() => setLarge(true)} data-testid="approval-view-large">
+                <Maximize2 data-icon="inline-start" />
+                {t('approvals.viewLarge')}
+              </Button>
+              <CodeBlock size="sm">
+                <CodeBlockContent wrap className="max-h-48">{approval.details}</CodeBlockContent>
+              </CodeBlock>
+            </>
           )}
           {!isPending && approval.note && approval.resolvedBy !== 'policy' && (
             <p className="text-xs text-muted-foreground italic">“{approval.note}”</p>
@@ -244,6 +255,34 @@ export function ApprovalCard({
             <p className="text-xs text-muted-foreground">{blockedHint}</p>
           )}
         </ItemFooter>
+      )}
+      {approval.details && (
+        <Dialog open={large} onOpenChange={setLarge}>
+          <DialogContent className="sm:max-w-3xl">
+            <DialogHeader>
+              <DialogTitle className="text-lg leading-snug">{approval.action}</DialogTitle>
+              <DialogDescription>{kindLabel} · {t('approvals.needs', { role: roleText })}</DialogDescription>
+            </DialogHeader>
+            <DialogBody className="text-base leading-relaxed">
+              <MarkdownContent content={approvalDetailsMarkdown(approval.details)} agentNames={[]} />
+            </DialogBody>
+            {isPending && canDecide && (
+              <DialogFooter className="flex-col items-stretch gap-2 sm:flex-col">
+                <Textarea value={note} onChange={(e) => setNote(e.target.value)} placeholder={t('approvals.notePlaceholder')} rows={2} />
+                <div className="flex justify-end gap-2">
+                  <Button variant="outline" disabled={busy !== null} onClick={() => decide('reject')}>
+                    {busy === 'reject' ? <Spinner data-icon="inline-start" /> : <X data-icon="inline-start" />}
+                    {busy === 'reject' ? t('approvals.sending') : t('approvals.reject')}
+                  </Button>
+                  <Button disabled={busy !== null} onClick={() => decide('approve')}>
+                    {busy === 'approve' ? <Spinner data-icon="inline-start" /> : <Check data-icon="inline-start" />}
+                    {busy === 'approve' ? t('approvals.sending') : t('approvals.approve')}
+                  </Button>
+                </div>
+              </DialogFooter>
+            )}
+          </DialogContent>
+        </Dialog>
       )}
     </Item>
   );

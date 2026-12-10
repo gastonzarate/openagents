@@ -1451,6 +1451,7 @@ export const messages: Messages = {
     reject: '拒绝',
     sending: '提交中…',
     addNote: '添加备注',
+    viewLarge: '放大查看',
     notePlaceholder: '给智能体的备注（可选）…',
     approvedBy: '{who} 已批准',
     rejectedBy: '{who} 已拒绝',

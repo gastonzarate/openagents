@@ -1469,6 +1469,7 @@ export const messages = {
     reject: 'Reject',
     sending: 'Sending…',
     addNote: 'Add a note',
+    viewLarge: 'View large',
     notePlaceholder: 'A note for the agent (optional)…',
     approvedBy: 'Approved by {who}',
     rejectedBy: 'Rejected by {who}',
