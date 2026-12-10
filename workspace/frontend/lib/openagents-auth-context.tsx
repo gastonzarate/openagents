@@ -4,7 +4,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback, use
 import { desktopHost } from './desktop-host';
 import { workspaceApi } from './api';
 import {
-  clearWorkspaceSession, loadWorkspaceSession, renewWorkspaceSession, sessionNeedsRenewal, type WorkspaceSession,
+  clearWorkspaceSession, exchangeCloudflareAccess, loadWorkspaceSession, renewWorkspaceSession, sessionNeedsRenewal, type WorkspaceSession,
 } from './workspace-session';
 
 /** How often a page on a workspace session checks whether to renew it. */
@@ -41,6 +41,10 @@ const OPENAGENTS_HOSTNAMES = [
     .split(',').map((h) => h.trim()).filter(Boolean),
 ];
 
+// Self-hosted behind Cloudflare Access (build-time): the person Access already
+// identified becomes the signed-in user, without Google/Firebase.
+const CLOUDFLARE_ACCESS = process.env.NEXT_PUBLIC_CF_ACCESS === '1';
+
 const OpenAgentsAuthContext = createContext<OpenAgentsAuthContextValue | null>(null);
 
 export function useOpenAgentsAuth() {
@@ -73,8 +77,7 @@ export function OpenAgentsAuthProvider({ children }: { children: React.ReactNode
     // A workspace-issued session (the Google-free path, see lib/workspace-session)
     // is authoritative on its own: restore it immediately, without waiting on
     // — or being overridden by — Firebase, which may be unreachable.
-    const stored = loadWorkspaceSession();
-    if (stored) {
+    const restore = (stored: WorkspaceSession) => {
       setUser({
         email: stored.email,
         displayName: stored.displayName || stored.email,
@@ -83,7 +86,20 @@ export function OpenAgentsAuthProvider({ children }: { children: React.ReactNode
       setIdToken(stored.token);
       setSession(stored);
       setLoading(false);
+    };
+    const stored = loadWorkspaceSession();
+    if (stored) {
+      restore(stored);
       return;
+    }
+    if (CLOUDFLARE_ACCESS) {
+      let cancelled = false;
+      void exchangeCloudflareAccess().then((fresh) => {
+        if (cancelled) return;
+        if (fresh) restore(fresh);
+        else setLoading(false);
+      });
+      return () => { cancelled = true; };
     }
 
     if (desktopHost()) { setLoading(false); return; }

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
-  exchangeHandoffToken, loadWorkspaceSession, renewWorkspaceSession, saveWorkspaceSession, sessionNeedsRenewal,
+  exchangeCloudflareAccess, exchangeHandoffToken, loadWorkspaceSession, renewWorkspaceSession, saveWorkspaceSession, sessionNeedsRenewal,
 } from './workspace-session';
 
 const request = vi.fn();
@@ -81,4 +81,29 @@ it('asks for renewal only in the last week of a session', () => {
   const now = 1_000_000;
   expect(sessionNeedsRenewal({ ...held, expiresAt: now + 20 * 86400 }, now)).toBe(false);
   expect(sessionNeedsRenewal({ ...held, expiresAt: now + 3 * 86400 }, now)).toBe(true);
+});
+
+it('trades the Cloudflare Access assertion for a stored session', async () => {
+  request.mockResolvedValue(new Response(JSON.stringify({ data: {
+    session_token: 'cf-session', email: 'owner@example.com', display_name: null,
+    expires_at: new Date(Date.now() + 3600_000).toISOString(),
+  } })));
+  const session = await exchangeCloudflareAccess();
+  expect(request).toHaveBeenCalledExactlyOnceWith(
+    'https://workspace-endpoint.openagents.org/v1/auth/cf-access-session',
+    { method: 'POST', credentials: 'same-origin' },
+  );
+  expect(session?.email).toBe('owner@example.com');
+  expect(loadWorkspaceSession()).toEqual(session);
+});
+
+it.each([401, 503])('falls back to signed out when Access is %s', async status => {
+  request.mockResolvedValue(new Response(JSON.stringify({ message: 'no' }), { status }));
+  expect(await exchangeCloudflareAccess()).toBeNull();
+  expect(loadWorkspaceSession()).toBeNull();
+});
+
+it('falls back to signed out when the request fails', async () => {
+  request.mockRejectedValue(new TypeError('Failed to fetch'));
+  expect(await exchangeCloudflareAccess()).toBeNull();
 });

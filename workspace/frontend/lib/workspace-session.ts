@@ -42,6 +42,31 @@ export async function exchangeHandoffToken(customToken: string): Promise<Workspa
   return session;
 }
 
+/** Behind Cloudflare Access (self-hosted dashboards): the edge forwards a
+ * signed Cf-Access-Jwt-Assertion header with this same-origin request, and
+ * the backend trades it for a workspace session. Null when Access is not in
+ * front of this deployment or the assertion is rejected. */
+export async function exchangeCloudflareAccess(): Promise<WorkspaceSession | null> {
+  try {
+    const res = await fetch(`${API_URL}/v1/auth/cf-access-session`, {
+      method: 'POST',
+      credentials: 'same-origin',
+    });
+    const json = await res.json().catch(() => null);
+    if (!res.ok || !json?.data?.session_token) return null;
+    const session: WorkspaceSession = {
+      token: json.data.session_token,
+      email: json.data.email,
+      displayName: json.data.display_name ?? null,
+      expiresAt: Math.floor(new Date(json.data.expires_at).getTime() / 1000),
+    };
+    saveWorkspaceSession(session);
+    return session;
+  } catch {
+    return null;
+  }
+}
+
 export function saveWorkspaceSession(session: WorkspaceSession): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(session));

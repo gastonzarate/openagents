@@ -7,6 +7,8 @@ POST /v1/auth/session        Exchange an openagents.org login-handoff custom
 POST /v1/auth/apple-session  Exchange a native Sign in with Apple identity
                              token for the same kind of session JWT.
 POST /v1/auth/session/renew  Trade a still-valid session for a fresh one.
+POST /v1/auth/cf-access-session  Trade the Cloudflare Access assertion of a
+                             self-hosted dashboard for the same session JWT.
 
 Background: openagents.org logs the user in (Google/GitHub/Apple or our own
 email+password accounts), mints a one-time Firebase custom token and redirects
@@ -33,7 +35,9 @@ from fastapi import APIRouter, Header
 from pydantic import BaseModel, Field
 
 from app.firebase_auth import (
+    cf_access_enabled,
     exchange_custom_token,
+    verify_cf_access_claims,
     verify_apple_claims,
     mint_workspace_session,
     renew_workspace_session,
@@ -167,6 +171,47 @@ def create_apple_session(body: AppleSessionRequest):
     claims = {**claims, "email": claims["email"].strip().lower()}
     token, exp = mint_workspace_session(claims)
     logger.info("auth: issued workspace session for %s (apple)", claims["email"])
+    return success_response({
+        "session_token": token,
+        "expires_at": datetime.fromtimestamp(exp, tz=timezone.utc).isoformat(),
+        "email": claims["email"],
+        "display_name": claims.get("display_name"),
+    })
+
+
+@router.post("/cf-access-session")
+def create_cf_access_session(
+    cf_access_jwt_assertion: Optional[str] = Header(None),
+):
+    """Exchange the Cloudflare Access assertion for a workspace session.
+
+    For a self-hosted dashboard published behind Cloudflare Access: Access
+    authenticates the person at the edge and forwards a signed
+    Cf-Access-Jwt-Assertion header with every request. The header is verified
+    here (team certs, issuer, AUD tag), so a caller that reaches the backend
+    some other way cannot forge one.
+
+    Responses:
+      200 {session_token, expires_at, email, display_name}
+      401 no assertion, or it was rejected
+      503 Access or workspace sessions are not configured on this deployment
+    """
+    if not (workspace_session_enabled() and cf_access_enabled()):
+        return json_response(
+            ResponseCode.INTERNAL_ERROR,
+            "Cloudflare Access sign-in is not enabled on this server",
+            status_code=503,
+        )
+
+    claims = verify_cf_access_claims(cf_access_jwt_assertion or "")
+    if not claims:
+        return json_response(
+            ResponseCode.UNAUTHORIZED,
+            "Cloudflare Access assertion was rejected. Reload the page to sign in again.",
+        )
+
+    token, exp = mint_workspace_session(claims)
+    logger.info("auth: issued workspace session for %s (cloudflare access)", claims["email"])
     return success_response({
         "session_token": token,
         "expires_at": datetime.fromtimestamp(exp, tz=timezone.utc).isoformat(),

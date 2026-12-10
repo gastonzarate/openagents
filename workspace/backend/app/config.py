@@ -60,6 +60,14 @@ class Config:
         os.environ.get("WORKSPACE_SESSION_MAX_AGE_DAYS", "90")
     )
 
+    # Cloudflare Access in front of a self-hosted dashboard. When both are set,
+    # POST /v1/auth/cf-access-session trades the Cf-Access-Jwt-Assertion header
+    # (signed by the team's Access certs, audience = the Access application's
+    # AUD tag) for a workspace session, so the person Access already identified
+    # is a signed-in member without Google/Firebase. Unset = disabled (503).
+    CF_ACCESS_TEAM_DOMAIN: str = os.environ.get("CF_ACCESS_TEAM_DOMAIN", "")
+    CF_ACCESS_AUD: str = os.environ.get("CF_ACCESS_AUD", "")
+
     # Sign in with Apple. Native ("Sign in with Apple" on the iOS app) issues an
     # identity token whose `aud` is the app's bundle id; web/services flows use
     # the Services ID instead. Accept a comma-separated allowlist so both work.

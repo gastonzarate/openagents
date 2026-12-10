@@ -177,6 +177,76 @@ def verify_apple_token(token: str) -> Optional[str]:
 
 
 # ---------------------------------------------------------------------------
+# Cloudflare Access
+# ---------------------------------------------------------------------------
+
+_cf_access_jwk_clients: dict = {}
+_cf_access_lock = threading.Lock()
+
+
+def cf_access_enabled() -> bool:
+    return bool(config.CF_ACCESS_TEAM_DOMAIN and config.CF_ACCESS_AUD)
+
+
+def _cf_access_issuer() -> str:
+    domain = config.CF_ACCESS_TEAM_DOMAIN.strip().rstrip("/")
+    if not domain.startswith("https://"):
+        domain = "https://" + domain.removeprefix("http://")
+    return domain
+
+
+def _get_cf_access_jwk_client(issuer: str):
+    client = _cf_access_jwk_clients.get(issuer)
+    if client is None:
+        with _cf_access_lock:
+            client = _cf_access_jwk_clients.get(issuer)
+            if client is None:
+                from jwt import PyJWKClient
+                client = PyJWKClient(f"{issuer}/cdn-cgi/access/certs")
+                _cf_access_jwk_clients[issuer] = client
+    return client
+
+
+def verify_cf_access_claims(token: str) -> Optional[dict]:
+    """Verify a Cloudflare Access application token (Cf-Access-Jwt-Assertion).
+
+    Checks the RS256 signature against the team's published certs, the issuer
+    (the team domain) and the audience (the application's AUD tag). Only user
+    tokens carry an email; service-token assertions are rejected. Returns
+    {"provider", "email", "display_name", "email_verified"} or None.
+    """
+    if not token or not cf_access_enabled():
+        return None
+    try:
+        import jwt
+
+        issuer = _cf_access_issuer()
+        signing_key = _get_cf_access_jwk_client(issuer).get_signing_key_from_jwt(token)
+        decoded = jwt.decode(
+            token,
+            signing_key.key,
+            algorithms=["RS256"],
+            audience=config.CF_ACCESS_AUD,
+            issuer=issuer,
+            options={"require": ["exp", "iss", "aud"]},
+        )
+    except Exception as e:
+        logger.warning("firebase_auth: Cloudflare Access token rejected: %s", e)
+        return None
+    email = (decoded.get("email") or "").strip().lower()
+    if not email:
+        return None
+    return {
+        "provider": "cf_access",
+        "email": email,
+        "display_name": None,
+        # Access only issues a user token after its identity provider (or a
+        # one-time PIN sent to the address) proved the email.
+        "email_verified": True,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Workspace-issued login session
 # ---------------------------------------------------------------------------
 #
