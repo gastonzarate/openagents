@@ -17,6 +17,7 @@ import { SettingsCard } from '@/components/settings/settings-card';
 import { ListEmpty, ListLoading, SettingsList } from '@/components/settings/settings-list';
 import { workspaceApi } from '@/lib/api';
 import { canActOnApproval } from '@/lib/approvals';
+import { queueDecision, undoDecision, UNDO_WINDOW_MS } from '@/lib/approval-undo';
 import { threadPath } from '@/lib/thread-link';
 import { useFormatters, useT } from '@/lib/i18n';
 import type { MessageKey } from '@/lib/i18n/translate';
@@ -59,16 +60,37 @@ export default function ApprovalsSettingsPage() {
   }, []);
   useEffect(() => { loadPending(); }, [loadPending]);
 
-  const decide = async (a: ApprovalRequest, decision: 'approve' | 'reject') => {
-    setBusyId(a.id);
-    try {
-      const updated = await workspaceApi.resolveApproval(a.id, decision);
-      setPending((prev) => (prev || []).flatMap((x) => x.id !== a.id ? [x] : updated.status === 'pending' ? [updated] : []));
-    } catch {
-      toast.error(t('approvals.failed'));
-    } finally {
-      setBusyId(null);
-    }
+  // Same undo window as the approval card (lib/approval-undo): the request leaves the list at once and is sent
+  // UNDO_WINDOW_MS later unless undone from the toast, which puts it back.
+  const decide = (a: ApprovalRequest, decision: 'approve' | 'reject') => {
+    setPending((prev) => (prev || []).filter((x) => x.id !== a.id));
+    queueDecision(a.id, decision, async (keepalive) => {
+      setBusyId(a.id);
+      try {
+        const updated = await workspaceApi.resolveApproval(a.id, decision, undefined, { keepalive });
+        if (updated.status === 'pending') setPending((prev) => [updated, ...(prev || []).filter((x) => x.id !== a.id)]);
+      } catch {
+        toast.error(t('approvals.failed'));
+        loadPending();
+      } finally {
+        setBusyId(null);
+      }
+    });
+    const toastId = `approval-undo-${a.id}`;
+    toast(t(decision === 'approve' ? 'approvals.undoApproved' : 'approvals.undoRejected', { seconds: String(UNDO_WINDOW_MS / 1000) }), {
+      id: toastId,
+      description: a.action.length > 120 ? `${a.action.slice(0, 119)}…` : a.action,
+      duration: UNDO_WINDOW_MS,
+      action: {
+        label: t('approvals.undo'),
+        onClick: () => {
+          toast.dismiss(toastId);
+          if (!undoDecision(a.id)) return;
+          setPending((prev) => [a, ...(prev || []).filter((x) => x.id !== a.id)]);
+          toast(t('approvals.undone'), { duration: 3000 });
+        },
+      },
+    });
   };
 
   // ── Policy ──

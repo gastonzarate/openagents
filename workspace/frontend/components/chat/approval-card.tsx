@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { Check, Lock, Maximize2, ShieldAlert, X } from 'lucide-react';
+import { Check, Lock, Maximize2, ShieldAlert, Undo2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -18,6 +18,7 @@ import { useMe } from '@/hooks/use-me';
 import { useFormatters, useT } from '@/lib/i18n';
 import { approvalActionBlockedReason, canActOnApproval, normalizePolicyRequirements } from '@/lib/approvals';
 import { roleLabel } from '@/lib/roles';
+import { queueDecision, queuedDecision, subscribeQueuedDecisions, undoDecision, UNDO_WINDOW_MS, type QueuedDecision } from '@/lib/approval-undo';
 import type { MessageKey } from '@/lib/i18n/translate';
 import type { ApprovalRequest } from '@/lib/types';
 
@@ -68,6 +69,12 @@ export function ApprovalCard({
   const [showNote, setShowNote] = useState(false);
   const [busy, setBusy] = useState<Busy>(null);
   const [large, setLarge] = useState(false);
+  // A decision held for the undo window (lib/approval-undo): not sent yet.
+  const [queued, setQueued] = useState<QueuedDecision | null>(() => queuedDecision(initial.id));
+  useEffect(() => {
+    setQueued(queuedDecision(approval.id));
+    return subscribeQueuedDecisions(() => setQueued(queuedDecision(approval.id)));
+  }, [approval.id]);
 
   // Live status: pending list is the cheap signal; the record is the truth.
   const stillPending = pendingApprovals.some((a) => a.id === approval.id);
@@ -120,15 +127,36 @@ export function ApprovalCard({
       : t('approvals.failed'));
   };
 
-  const decide = async (decision: 'approve' | 'reject') => {
+  const send = async (decision: QueuedDecision, sentNote: string | undefined, keepalive: boolean) => {
     setBusy(decision);
     try {
-      finish(await workspaceApi.resolveApproval(approval.id, decision, note.trim() || undefined));
+      finish(await workspaceApi.resolveApproval(approval.id, decision, sentNote, { keepalive }));
     } catch (e) {
       fail(e);
     } finally {
       setBusy(null);
     }
+  };
+
+  const undoToastId = `approval-undo-${approval.id}`;
+
+  const undo = () => {
+    toast.dismiss(undoToastId);
+    if (undoDecision(approval.id)) toast(t('approvals.undone'), { duration: 3000 });
+  };
+
+  // Approve and Reject wait UNDO_WINDOW_MS before reaching the server; the toast offers the undo meanwhile.
+  const decide = (decision: QueuedDecision) => {
+    const sentNote = note.trim() || undefined;
+    setLarge(false);
+    queueDecision(approval.id, decision, (keepalive) => send(decision, sentNote, keepalive));
+    const title = approval.action.length > 120 ? `${approval.action.slice(0, 119)}…` : approval.action;
+    toast(t(decision === 'approve' ? 'approvals.undoApproved' : 'approvals.undoRejected', { seconds: String(UNDO_WINDOW_MS / 1000) }), {
+      id: undoToastId,
+      description: title,
+      duration: UNDO_WINDOW_MS,
+      action: { label: t('approvals.undo'), onClick: undo },
+    });
   };
 
   const kindLabel = t(KIND_KEYS[approval.kind] ?? 'approvals.kinds.generic');
@@ -197,6 +225,11 @@ export function ApprovalCard({
           {approval.requesterEmail && (
             <span>{t('approvals.onBehalfOf', { who: personName(approval.requesterEmail) })}</span>
           )}
+          {isPending && queued && (
+            <span className="font-medium text-warning" data-testid="approval-queued">
+              {t(queued === 'approve' ? 'approvals.queuedApprove' : 'approvals.queuedReject')}
+            </span>
+          )}
           {verdictText && (
             <span className={cn('font-medium', verdictTone)}>
               {verdictText}
@@ -207,7 +240,15 @@ export function ApprovalCard({
       </ItemContent>
 
       {/* Decision — Deny then Approve, as in shadcn AI Elements Confirmation */}
-      {isPending && canDecide && (
+      {isPending && canDecide && queued && busy === null && (
+        <ItemActions>
+          <Button size="sm" variant="outline" onClick={undo} data-testid="approval-undo">
+            <Undo2 data-icon="inline-start" />
+            {t('approvals.undo')}
+          </Button>
+        </ItemActions>
+      )}
+      {isPending && canDecide && !queued && (
         <ItemActions>
           <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => decide('reject')}>
             {busy === 'reject' ? <Spinner data-icon="inline-start" /> : <X data-icon="inline-start" />}
@@ -240,7 +281,7 @@ export function ApprovalCard({
             <p className="text-xs text-muted-foreground italic">“{approval.note}”</p>
           )}
           {!!requirements?.approved_by.length && <p className="text-xs text-muted-foreground">{t('approvals.reviewedBy', { people: requirements.approved_by.map(personName).join(', ') })}</p>}
-          {isPending && canDecide && (showNote ? (
+          {isPending && canDecide && !queued && (showNote ? (
             <Textarea
               value={note}
               onChange={(e) => setNote(e.target.value)}
@@ -267,7 +308,7 @@ export function ApprovalCard({
             <DialogBody>
               <ApprovalReading details={approval.details} />
             </DialogBody>
-            {isPending && canDecide && (
+            {isPending && canDecide && !queued && (
               <DialogFooter className="flex-col items-stretch gap-2 sm:flex-col">
                 <Textarea value={note} onChange={(e) => setNote(e.target.value)} placeholder={t('approvals.notePlaceholder')} rows={2} />
                 <div className="flex justify-end gap-2">

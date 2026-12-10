@@ -2321,9 +2321,11 @@ class WorkspaceApi {
   }
 
 
-  async resolveApproval(id: string, decision: 'approve' | 'reject', note?: string): Promise<ApprovalRequest> {
+  /** `keepalive`: the request outlives the page (a decision sent as the tab closes). */
+  async resolveApproval(id: string, decision: 'approve' | 'reject', note?: string, { keepalive = false }: { keepalive?: boolean } = {}): Promise<ApprovalRequest> {
     const raw = await this.request<Record<string, unknown>>(`/v1/approvals/${id}/${decision}`, {
       method: 'POST',
+      ...(keepalive ? { keepalive: true } : {}),
       body: JSON.stringify({ network: this.workspaceId, ...(note ? { note } : {}) }),
     });
     return this.mapApproval(raw);

@@ -27,12 +27,34 @@ it.each(['approve','reject'] as const)('lets the named owner %s directly in the 
   expect(host.textContent).not.toContain('reaction controls');
   const button=Array.from(host.querySelectorAll('button')).find(b=>b.textContent===`approvals.${decision}`)!;
   expect(button).toBeTruthy();
-  await act(async()=>button.click());
-  expect(mocks.resolveApproval).toHaveBeenCalledWith('approval-1',decision,undefined);
+  vi.useFakeTimers();
+  try {
+    await act(async()=>button.click());
+    // Held for the undo window: nothing reaches the server yet, and the card offers the undo.
+    expect(mocks.resolveApproval).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-testid="approval-undo"]')).not.toBeNull();
+    await act(async()=>{ await vi.advanceTimersByTimeAsync(10_000); });
+  } finally { vi.useRealTimers(); }
+  expect(mocks.resolveApproval).toHaveBeenCalledWith('approval-1',decision,undefined,{ keepalive:false });
   expect(mocks.refreshApprovals).toHaveBeenCalledOnce();
   expect(host.textContent).toContain('Maya Chen');
   expect(Array.from(host.querySelectorAll('button')).some(b=>b.textContent==='approvals.approve')).toBe(false);
 });
+it('undoes a decision inside the 10 second window without sending it', async()=>{
+  await act(async()=>root.render(React.createElement(ChatMessage,{message})));
+  vi.useFakeTimers();
+  try {
+    const approve=Array.from(host.querySelectorAll('button')).find(b=>b.textContent==='approvals.approve')!;
+    await act(async()=>approve.click());
+    await act(async()=>{ await vi.advanceTimersByTimeAsync(9_000); });
+    await act(async()=>(host.querySelector('[data-testid="approval-undo"]') as HTMLButtonElement).click());
+    await act(async()=>{ await vi.advanceTimersByTimeAsync(5_000); });
+  } finally { vi.useRealTimers(); }
+  expect(mocks.resolveApproval).not.toHaveBeenCalled();
+  expect(host.querySelector('[data-testid="approval-undo"]')).toBeNull();
+  expect(Array.from(host.querySelectorAll('button')).some(b=>b.textContent==='approvals.approve')).toBe(true);
+});
+
 it('shows the request to Sam without giving him the owner’s decision buttons', async()=>{
   mocks.email='sam@example.com';
   await act(async()=>root.render(React.createElement(ChatMessage,{message})));
