@@ -1053,12 +1053,21 @@ class WorkspaceClient {
     return data.data || data;
   }
 
-  async listNotifications(workspaceId, token, { limit = 50 } = {}) {
+  async listNotifications(workspaceId, token, { limit = 50, offset = 0, status = 'active' } = {}) {
     const params = new URLSearchParams({
       network: workspaceId,
       limit: String(limit),
+      offset: String(offset),
+      status,
     });
     const data = await this._get(`/v1/notifications?${params}`, this._wsHeaders(token));
+    return data.data || data;
+  }
+
+  // The existing endpoint resolves the workspace from the row and authorizes
+  // this token. Keep the same client identity; never use a machine-level client.
+  async getNotification(token, notificationId) {
+    const data = await this._get(`/v1/notifications/${encodeURIComponent(notificationId)}`, this._wsHeaders(token));
     return data.data || data;
   }
 

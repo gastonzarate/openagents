@@ -491,12 +491,25 @@ function buildToolDefs(disabledModules) {
       },
       {
         name: 'workspace_get_notifications',
-        description: 'List notifications you have sent to the workspace inbox.',
+        description: 'List a bounded page of workspace inbox summaries with IDs, source and channel. Defaults to active notifications; request status=dismissed explicitly to find archived editorial feedback. Use workspace_read_notification with an ID for the complete message. A next_offset means another page may exist; no pages are fetched automatically.',
         inputSchema: {
           type: 'object',
           properties: {
-            limit: { type: 'integer', description: 'Number of notifications to return (default 20)' },
+            limit: { type: 'integer', minimum: 1, maximum: 50, default: 20, description: 'Maximum summaries to return (1–50, default 20)' },
+            offset: { type: 'integer', minimum: 0, default: 0, description: 'Page offset; use next_offset to continue explicitly' },
+            status: { type: 'string', enum: ['active', 'dismissed'], default: 'active', description: 'Request dismissed explicitly to read notification history' },
           },
+        },
+      },
+      {
+        name: 'workspace_read_notification',
+        description: 'Read one complete workspace notification by ID, including dismissed history, using your existing workspace access. This does not mark it read or change any decision. For approvals, approval_status=null means unknown/not included; use workspace_check_approval with action_ref to check the decision.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            notification_id: { type: 'string', minLength: 1, description: 'ID from workspace_get_notifications or a saved notification reference' },
+          },
+          required: ['notification_id'],
         },
       },
     );
@@ -1202,17 +1215,44 @@ class McpServer {
       }
 
       case 'workspace_get_notifications': {
+        const limit = args.limit === undefined ? 20 : args.limit;
+        const offset = args.offset === undefined ? 0 : args.offset;
+        const status = args.status === undefined ? 'active' : args.status;
+        if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new Error('limit must be an integer from 1 to 50');
+        if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('offset must be a non-negative safe integer');
+        if (!['active', 'dismissed'].includes(status)) throw new Error('status must be active or dismissed');
         const data = await this.ws.listNotifications(this.workspaceId, this.token, {
-          limit: args.limit || 20,
+          limit, offset, status,
         });
-        const notifications = (data && data.notifications) || [];
-        if (!notifications.length) return text('No notifications.');
-        const lines = notifications.map((n) => {
-          const readStatus = n.is_read ? '[read]' : '[unread]';
-          const prio = n.priority !== 'normal' ? ` [${n.priority}]` : '';
-          return `- ${readStatus}${prio} ${n.title}: ${n.message.slice(0, 80)}${n.message.length > 80 ? '...' : ''} (${n.created_at})`;
+        const notifications = ((data && data.notifications) || []).slice(0, limit);
+        const summaries = notifications.map((n) => {
+          const message = n.message || '';
+          return {
+            id: n.id, title: n.title, message_preview: message.slice(0, 80),
+            message_truncated: message.length > 80,
+            created_by: n.created_by, channel_name: n.channel_name,
+            status: n.status, is_read: n.is_read, priority: n.priority,
+            kind: n.kind, action_ref: n.action_ref,
+            approval_status: n.approval_status, created_at: n.created_at,
+          };
         });
-        return text(lines.join('\n'));
+        return text(JSON.stringify({
+          status, limit, offset,
+          next_offset: notifications.length === limit ? offset + notifications.length : null,
+          approval_status_note: 'null means unknown/not included, not a missing or changed decision.',
+          notifications: summaries,
+        }));
+      }
+
+      case 'workspace_read_notification': {
+        if (typeof args.notification_id !== 'string' || !args.notification_id.trim()) {
+          throw new Error('notification_id is required');
+        }
+        const notification = await this.ws.getNotification(this.token, args.notification_id);
+        return text(JSON.stringify({
+          ...notification,
+          approval_status_note: 'null means unknown/not included, not a missing or changed decision. For approvals, use workspace_check_approval with action_ref.',
+        }));
       }
 
       // ── Approvals ──

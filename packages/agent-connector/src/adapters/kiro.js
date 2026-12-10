@@ -101,6 +101,13 @@ const STOP_GRACE_MS = 3000;
 const CANCEL_GRACE_MS = 1500;
 const STDERR_CAP = 8000;
 const THINKING_PREVIEW = 600;
+const MCP_OBSERVATION_MS = 2000;
+
+const MCP_EVENTS = new Map([
+  ['_kiro.dev/mcp/server_initialized', 'initialized'],
+  ['_kiro.dev/mcp/server_init_failure', 'failed'],
+  ['_kiro.dev/mcp/oauth_request', 'authorization_required'],
+]);
 
 class KiroAdapter extends BaseAdapter {
   /**
@@ -127,6 +134,7 @@ class KiroAdapter extends BaseAdapter {
     this._watchdogIntervalMs = WATCHDOG_INTERVAL_MS;
     this._watchdogMax = WATCHDOG_MAX;
     this._handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS;
+    this._mcpObservationMs = MCP_OBSERVATION_MS;
     this._loadSessions();
   }
 
@@ -444,6 +452,32 @@ class KiroAdapter extends BaseAdapter {
     });
   }
 
+  /** Expected configuration is NOT proof that the CLI loaded a server. */
+  _mcpConfiguration(cwd, args, mcpServers) {
+    const servers = new Map();
+    let profileSource = 'unspecified';
+    const index = args.indexOf('--agent');
+    const agent = index >= 0 && args[index + 1];
+    if (agent) {
+      const local = path.join(cwd, '.kiro', 'agents', `${agent}.json`);
+      const global = path.join(os.homedir(), '.kiro', 'agents', `${agent}.json`);
+      try {
+        const isLocal = fs.existsSync(local);
+        const profile = JSON.parse(fs.readFileSync(isLocal ? local : global, 'utf8'));
+        profileSource = isLocal ? 'local_profile' : 'global_profile';
+        for (const [name, config] of Object.entries(profile.mcpServers || {})) {
+          if (config && config.disabled !== true) servers.set(name, { required: config.waitForReady === true });
+        }
+      } catch { profileSource = 'unreadable'; }
+    }
+    for (const server of mcpServers) {
+      if (server && typeof server.name === 'string') servers.set(server.name, {
+        required: server.name === WORKSPACE_MCP_NAME || (servers.get(server.name) || {}).required === true,
+      });
+    }
+    return { servers, profileSource };
+  }
+
   /**
    * Run one turn: start the server, open or resume the session, send the
    * prompt, stream its updates into the channel, end the server.
@@ -454,13 +488,73 @@ class KiroAdapter extends BaseAdapter {
   async _runTurn({ channel, bin, args, cwd, env, resumeId, mcpServers, blocks, secrets }) {
     if (this._stoppedBeforeStart(channel)) return { userStopped: true };
 
+    const startedAt = Date.now();
+    const runId = crypto.randomUUID();
+    let stage = 'spawn';
+    let stageAt = startedAt;
+    let promptSent = false;
+    let pid = null;
+    const diagnostic = (event, fields = {}, level = 'info') => this._log(`Kiro diagnostic ${JSON.stringify({
+      schemaVersion: 1, runId, pid, event, stage, elapsedMs: Date.now() - startedAt, promptSent, ...fields,
+    })}`, level);
+    const begin = (name) => { stage = name; stageAt = Date.now(); diagnostic('stage', { status: 'started' }); };
+    const completed = () => diagnostic('stage', { status: 'ok', durationMs: Date.now() - stageAt });
+    const configuration = this._mcpConfiguration(cwd, args, mcpServers);
+    const states = new Map([...configuration.servers].map(([name, config]) => [name, { ...config, state: 'unobserved' }]));
+    const aliases = new Map();
+    const safeName = (name) => {
+      if (configuration.servers.has(name) && /^[\w.-]{1,80}$/.test(name) && redactSecrets(name, secrets) === name) return name;
+      if (!aliases.has(name)) aliases.set(name, `unconfigured_${aliases.size + 1}`);
+      return aliases.get(name);
+    };
+    const snapshot = () => [...states].map(([name, state]) => ({ server: safeName(name), ...state }));
+    const required = () => [...states.values()].filter((s) => s.required);
+    const blocked = () => required().some((s) => s.state === 'failed' || s.state === 'authorization_required');
+    const observed = () => configuration.profileSource !== 'unreadable' && required().every((s) => s.state === 'initialized');
+    let activeSession = resumeId || null;
+    const stagedEvents = [];
+    let wakeReadiness = null;
+    let ignoredSessions = 0;
+    let unparsedLines = 0;
+    let unknownMcpEvents = 0;
+    const applyMcp = (event) => {
+      if (event.sessionId && event.sessionId !== activeSession) { ignoredSessions++; return; }
+      const previous = states.get(event.name) || { required: false, state: 'unobserved' };
+      if (previous.state === event.state && previous.category === event.category) return;
+      const next = { required: previous.required, state: event.state, category: event.category };
+      states.set(event.name, next);
+      diagnostic('mcp', { server: safeName(event.name), ...next, source: 'kiro_notification', stage: event.stage, receivedElapsedMs: event.at });
+      if (wakeReadiness) wakeReadiness();
+    };
+    const onMcp = (method, params) => {
+      if (!MCP_EVENTS.has(method)) {
+        // Other schemas/engines are not interpreted as readiness evidence.
+        if (method.startsWith('_kiro.dev/mcp/') || method === '_kiro/mcp/status') unknownMcpEvents++;
+        return false;
+      }
+      if (!params || typeof params.serverName !== 'string' || !params.serverName || params.serverName.length > 256
+        || (params.sessionId !== undefined && (typeof params.sessionId !== 'string' || !params.sessionId))
+        || (params._meta && params._meta.kiro && params._meta.kiro.replay)) return true;
+      const state = MCP_EVENTS.get(method);
+      const text = typeof params.error === 'string' ? params.error : '';
+      const category = state === 'authorization_required' ? 'mcp_authorization_required'
+        : state === 'failed' ? (/timed? ?out|timeout/i.test(text) ? 'mcp_init_timeout' : 'mcp_init_failure') : 'mcp_initialized';
+      const event = { name: params.serverName, state, category, sessionId: typeof params.sessionId === 'string' ? params.sessionId : null, stage, at: Date.now() - startedAt };
+      if (activeSession) applyMcp(event);
+      else if (stagedEvents.length < 256) stagedEvents.push(event);
+      return true;
+    };
+    begin('spawn');
+
     let proc;
     try {
       proc = this._spawnKiro(bin, args, { cwd, env });
     } catch (e) {
+      diagnostic('finished', { category: 'spawn_failed', readiness: 'unobserved' }, 'warn');
       return { spawnError: e && e.message };
     }
-    this._log(`Spawning: ${path.basename(bin)} ${args.join(' ')} (cwd=${cwd})`);
+    pid = Number.isInteger(proc.pid) ? proc.pid : null;
+    completed();
     this._channelProcesses[channel] = proc;
 
     let stderr = '';
@@ -483,6 +577,9 @@ class KiroAdapter extends BaseAdapter {
     const toolsInFlight = new Set();
     const known = {};         // toolCallId → { toolKind, server }
     const announced = new Set();
+    const endedTools = new Set();
+    let mcpToolsStarted = 0;
+    let mcpToolsCompleted = 0;
     let pending = Promise.resolve();
     const post = (fn) => { pending = pending.then(fn).catch(() => {}); };
 
@@ -501,11 +598,16 @@ class KiroAdapter extends BaseAdapter {
 
     let lastFrameAt = Date.now();
     const onNotification = (method, params) => {
+      if (onMcp(method, params)) return;
       if (method === '_kiro.dev/agent/not_found') {
         agentNotFound = params || {};
         return;
       }
       if (method !== 'session/update') return;
+      if (activeSession && params && typeof params.sessionId === 'string' && params.sessionId !== activeSession) {
+        ignoredSessions++;
+        return;
+      }
       const ev = interpretUpdate(params, secrets);
       if (ev.kind === 'replay' || ev.kind === 'ignore') return;
       anyOutput = true;
@@ -522,11 +624,21 @@ class KiroAdapter extends BaseAdapter {
           if (announced.has(ev.id)) return;
           announced.add(ev.id);
         }
+        if (ev.server) {
+          mcpToolsStarted++;
+          diagnostic('mcp_tool', { server: safeName(ev.server), status: 'started', source: 'tool_call' });
+        }
         if (ev.label && ev.label !== lastLabel) {
           lastLabel = ev.label;
           post(() => this.sendStatus(channel, ev.label));
         }
       } else if (ev.kind === 'tool_end') {
+        const previous = ev.id && known[ev.id];
+        if (previous && previous.server && !endedTools.has(ev.id)) {
+          endedTools.add(ev.id);
+          if (!ev.failed) mcpToolsCompleted++;
+          diagnostic('mcp_tool', { server: safeName(previous.server), status: ev.denied ? 'denied' : ev.failed ? 'failed' : 'completed', source: 'tool_call_update' });
+        }
         if (ev.id) toolsInFlight.delete(ev.id);
         else toolsInFlight.clear();
       } else if (ev.kind === 'plan') {
@@ -539,7 +651,7 @@ class KiroAdapter extends BaseAdapter {
         const id = params && params.toolCall && params.toolCall.toolCallId;
         const answer = permissionOutcome(params, { mode: this._mode, known: id ? known[id] : null });
         if (this._mode === 'plan' && answer.outcome.optionId && /^reject/.test(answer.outcome.optionId)) {
-          this._log(`Plan mode: refused ${truncate((params.toolCall && params.toolCall.title) || 'a tool call', 80)}`);
+          this._log('Plan mode: refused a tool call');
         }
         return answer;
       }
@@ -550,7 +662,7 @@ class KiroAdapter extends BaseAdapter {
       onNotification,
       onRequest,
       onActivity: () => { lastFrameAt = Date.now(); },
-      onUnparsed: (line) => this._log(`Unparsed Kiro output (ignored): ${redactSecrets(truncate(line, 200), secrets)}`),
+      onUnparsed: () => { unparsedLines++; }, // Never log raw output or reasoning.
     });
 
     let settle;
@@ -561,13 +673,14 @@ class KiroAdapter extends BaseAdapter {
     let silences = 0;
     let killedByWatchdog = false;
     const watchdog = setInterval(() => {
+      if (killedByWatchdog) return;
       if (toolsInFlight.size) { silences = 0; return; }
       if (Date.now() - lastFrameAt < this._watchdogIntervalMs) return;
       silences += 1;
       if (silences === WATCHDOG_NUDGE_AT) post(() => this.sendStatus(channel, 'still working...'));
       if (silences >= this._watchdogMax) {
-        this._log('No output for ~5 minutes — ending a wedged Kiro run', 'warn');
         killedByWatchdog = true;
+        diagnostic('watchdog', { category: 'watchdog_silence', idleMs: Date.now() - lastFrameAt }, 'warn');
         void this._killTree(proc);
       }
     }, this._watchdogIntervalMs);
@@ -575,17 +688,21 @@ class KiroAdapter extends BaseAdapter {
     const result = {
       stopReason: null, text: '', sessionId: null, anyOutput: false, userStopped: false,
       staleSession: false, agentNotFound: null, error: null, stderr: '', watchdog: false,
+      mcpBlocked: null, diagnostic: null,
     };
 
     try {
       const hs = { timeoutMs: this._handshakeTimeoutMs };
+      begin('acp_initialize');
       await client.request('initialize', {
         protocolVersion: ACP_PROTOCOL_VERSION,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
         clientInfo: { name: 'openagents', version: this._clientVersion() },
       }, hs);
+      completed();
 
       let sessionId = null;
+      begin(resumeId ? 'session_load' : 'session_new');
       if (resumeId) {
         try {
           await client.request('session/load', { sessionId: resumeId, cwd, mcpServers }, hs);
@@ -604,6 +721,10 @@ class KiroAdapter extends BaseAdapter {
       }
       run.sessionId = sessionId;
       result.sessionId = sessionId;
+      activeSession = sessionId;
+      for (const event of stagedEvents) applyMcp(event);
+      stagedEvents.length = 0;
+      completed();
 
       if (agentNotFound) {
         result.agentNotFound = agentNotFound;
@@ -614,8 +735,29 @@ class KiroAdapter extends BaseAdapter {
         return result;
       }
 
+      begin('mcp_readiness');
+      if (!blocked() && !observed()) {
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, this._mcpObservationMs);
+          wakeReadiness = () => { if (blocked() || observed()) { clearTimeout(timer); resolve(); } };
+          wakeReadiness();
+        });
+        wakeReadiness = null;
+      }
+      const readiness = blocked() ? 'required_failure' : observed() ? 'observed' : 'unobserved';
+      diagnostic('mcp_readiness', { readiness, configurationScope: 'profile_and_explicit_session', profileSource: configuration.profileSource, servers: snapshot() });
+      if (blocked()) {
+        result.mcpBlocked = snapshot().filter((s) => s.required && ['failed', 'authorization_required'].includes(s.state));
+        return result;
+      }
+      if (this._stoppingChannels.has(channel)) { result.userStopped = true; return result; }
+
+      begin('prompt');
+      promptSent = true;
+      diagnostic('prompt_sent');
       const answer = await client.request('session/prompt', { sessionId, prompt: blocks });
       result.stopReason = (answer && answer.stopReason) || 'end_turn';
+      completed();
     } catch (e) {
       result.error = e;
     } finally {
@@ -637,6 +779,17 @@ class KiroAdapter extends BaseAdapter {
       // A CLI that never started also fails `initialize`; the spawn error is
       // the one that explains it.
       if (spawnError) result.spawnError = spawnError;
+      const rawFailure = `${result.stderr || ''}\n${result.error ? result.error.message : ''}`;
+      const oidcTransport = !!result.error && /oidc\.[\w.-]+\.amazonaws\.com\/token/i.test(rawFailure) && /dispatch failure|i\/o error|io error|fetch failed|sending request|timed? ?out/i.test(rawFailure);
+      const category = spawnError ? 'spawn_failed' : result.userStopped ? 'cancelled'
+        : result.mcpBlocked ? 'required_mcp_unavailable' : result.agentNotFound ? 'profile_not_found'
+          : result.watchdog ? 'watchdog_silence' : result.staleSession ? 'session_not_found'
+            : oidcTransport ? 'auth_oidc_transport' : result.error instanceof AcpTimeoutError ? `${stage}_timeout`
+              : result.error && /not (?:logged|signed) in|please log in|invalid_grant/i.test(rawFailure) ? 'auth_required'
+                : result.error && stage === 'prompt' && /dispatch failure|response stream/i.test(rawFailure) ? 'upstream_stream_failure'
+                  : result.error ? 'acp_error' : 'completed';
+      result.diagnostic = { category, stage, promptSent, profileSource: configuration.profileSource, readiness: blocked() ? 'required_failure' : observed() ? 'observed' : 'unobserved' };
+      diagnostic('finished', { ...result.diagnostic, servers: snapshot(), ignoredSessions, unparsedLines, unknownMcpEvents, mcpToolsStarted, mcpToolsCompleted }, result.error || result.mcpBlocked || result.watchdog ? 'warn' : 'info');
     }
     return result;
   }
@@ -658,8 +811,7 @@ class KiroAdapter extends BaseAdapter {
 
     const channel = msg.sessionId || this.channelName;
     this._stoppingChannels.delete(channel);
-    const sender = msg.senderName || msg.senderType || 'user';
-    this._log(`Processing message from ${sender} in ${channel}: ${this._redact(truncate(content, 80))}`);
+    this._log('Processing Kiro message');
 
     // Never silently fall back to the launcher/repo dir.
     const workingDir = this.workingDir || defaultAgentWorkdir(this.agentName);
@@ -781,6 +933,14 @@ class KiroAdapter extends BaseAdapter {
         return;
       }
 
+      if (run.mcpBlocked) {
+        this._clearSession(channel);
+        await this.sendError(channel,
+          `Kiro reported an unavailable required MCP (${run.mcpBlocked.map((s) => `${s.server}: ${s.state}`).join(', ')}). `
+          + 'The prompt was not sent. Check the MCP diagnostic before starting another turn.');
+        return;
+      }
+
       if (run.watchdog) {
         if (record) this._rememberSession(channel, record);
         await this.sendError(channel,
@@ -795,7 +955,6 @@ class KiroAdapter extends BaseAdapter {
         if (run.text && verdict.kind !== 'auth') {
           await this.sendResponse(channel, `${run.text}\n\n_${verdict.message}_`);
         } else {
-          this._log(`Kiro run failed (${verdict.kind}): ${redactSecrets(truncate(run.stderr || '', 300), secrets)}`, 'warn');
           await this.sendError(channel, verdict.message);
         }
         return;
@@ -825,6 +984,10 @@ class KiroAdapter extends BaseAdapter {
 
   /** A failed turn → { kind, message } with Kiro-specific guidance. */
   _classifyFailure(run, secrets) {
+    if (run.diagnostic && run.diagnostic.category === 'auth_oidc_transport') return {
+      kind: 'network',
+      message: 'Kiro could not reach its OIDC authentication service. This does not establish invalid credentials; check the network or upstream service before changing the login. The turn was not retried.',
+    };
     const e = run.error;
     let text = '';
     if (e instanceof AcpRpcError) text = rpcErrorText(e.rpcError);

@@ -28,6 +28,10 @@ const nextConfig = {
   },
   async rewrites() {
     return [
+      ...(process.env.OPENAGENTS_LOCAL_API_URL ? [{
+        source: '/openews-api/:path*',
+        destination: `${process.env.OPENAGENTS_LOCAL_API_URL}/:path*`,
+      }] : []),
       {
         source: '/wsapi/:path*',
         destination: 'https://workspace-endpoint.openagents.org/:path*',
