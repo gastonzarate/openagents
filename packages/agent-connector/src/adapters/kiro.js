@@ -133,6 +133,9 @@ class KiroAdapter extends BaseAdapter {
     this._versionProbe = null; // { at, bin, version, supported }
     this._watchdogIntervalMs = WATCHDOG_INTERVAL_MS;
     this._watchdogMax = WATCHDOG_MAX;
+    // openews T-229: una marca por vuelta abierta (canal → pid) para que el supervisor cuente procesos vivos.
+    this._vueltasDir = path.join(os.homedir(), '.openagents', 'vueltas', String(this.agentName || 'agente'));
+    try { fs.mkdirSync(this._vueltasDir, { recursive: true }); fs.writeFileSync(path.join(this._vueltasDir, '.activo'), String(Date.now())); } catch {}
     this._handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS;
     this._mcpObservationMs = MCP_OBSERVATION_MS;
     this._loadSessions();
@@ -485,6 +488,19 @@ class KiroAdapter extends BaseAdapter {
    * @returns {Promise<object>} { stopReason, text, sessionId, anyOutput,
    *   userStopped, staleSession, agentNotFound, error, stderr, watchdog }
    */
+  /** openews T-229: ~/.openagents/vueltas/<agente>/<canal>.json con { pid, runId, inicio } o, al cerrar, { fin }. */
+  _marcarVuelta(channel, datos) {
+    if (!this._vueltasDir || !channel) return;
+    const archivo = path.join(this._vueltasDir, `${encodeURIComponent(channel)}.json`);
+    try {
+      let previo = {};
+      if (!('inicio' in datos)) { try { previo = JSON.parse(fs.readFileSync(archivo, 'utf8')); } catch {} }
+      const tmp = `${archivo}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ ...previo, ...datos, canal: channel }));
+      fs.renameSync(tmp, archivo);
+    } catch {}
+  }
+
   async _runTurn({ channel, bin, args, cwd, env, resumeId, mcpServers, blocks, secrets }) {
     if (this._stoppedBeforeStart(channel)) return { userStopped: true };
 
@@ -555,6 +571,7 @@ class KiroAdapter extends BaseAdapter {
     }
     pid = Number.isInteger(proc.pid) ? proc.pid : null;
     completed();
+    this._marcarVuelta(channel, { pid, runId, inicio: startedAt });
     this._channelProcesses[channel] = proc;
 
     let stderr = '';
@@ -898,9 +915,14 @@ class KiroAdapter extends BaseAdapter {
       }
       blocks.push({ type: 'text', text: content });
 
-      const run = await this._runTurn({
-        channel, bin, args, cwd: workingDir, env, resumeId, mcpServers, blocks, secrets,
-      });
+      let run;
+      try {
+        run = await this._runTurn({
+          channel, bin, args, cwd: workingDir, env, resumeId, mcpServers, blocks, secrets,
+        });
+      } finally {
+        this._marcarVuelta(channel, { fin: Date.now() });
+      }
 
       if (run.staleSession) {
         this._log(`Kiro session ${resumeId} is gone — clearing and starting a fresh one`, 'warn');
