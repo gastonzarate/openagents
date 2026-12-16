@@ -2241,7 +2241,10 @@ async _runNodeCommand(n, cmd) {
   _agentConfigFingerprint(agentCfg) {
     // The modules switched off are part of what the running adapter was
     // built with: without them here a reload kept the old set until a restart.
+    // T-328: the runtime type too. A switch codex/claude -> kiro reloaded the
+    // config but kept the old adapter running until a restart.
     return JSON.stringify({
+      type: agentCfg.type || '',
       network: agentCfg.network || '',
       env: agentCfg.env || {},
       skills: agentCfg.skills || {},
