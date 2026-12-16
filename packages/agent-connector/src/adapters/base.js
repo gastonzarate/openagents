@@ -1832,7 +1832,10 @@ class BaseAdapter {
           const diferido = this._diferirPedido(current, channel);
           const sinTrabajo = diferido ? null : await this._frenoVueltasGuarda(channel);
           const tope = diferido || sinTrabajo ? null : this._topeDia(Date.now(), false);
-          const freno = diferido || sinTrabajo || tope ? null : this._frenoVueltas();
+          // Openews (T-276): la previa de un dato con hora (scripts/v2/previa.js, «[previa]», máx. previa.max_dia en 24 h)
+          // no pasa por el freno por hora: si se descarta no se repite y el dato sale sin previa. Sí cuenta en el tope diario.
+          const esPrevia = /previa$/.test(String(current.senderName || current.sender_name || '')) && /^@\S+ \[previa\]/.test(String(current.content || ''));
+          const freno = diferido || sinTrabajo || tope || esPrevia ? null : this._frenoVueltas();
           if (!diferido && !sinTrabajo && !tope && !freno) this._topeDia(Date.now(), true);
           if (diferido) {
             // Openews (T-91): el pedido de este remitente no despierta al agente; lo entrega el despertador.
@@ -1846,8 +1849,10 @@ class BaseAdapter {
             this._log(`Guarda en ${channel}: ${sinTrabajo}; mensaje descartado`, 'info');
           } else if (freno) {
             // Openews (T-91): tope de vueltas por hora, para que un ida y vuelta entre agentes no se vuelva un bucle.
-            this._log(`Freno de vueltas en ${channel}: ${freno}; mensaje descartado`, 'warn');
-            try { await this.sendStatus(channel, `freno: ${freno}, no corro esta vuelta`); } catch {}
+            // T-328: el mensaje frenado no se descarta; se difiere y se entrega al liberarse el cupo (task: primero).
+            const libre = this._diferirFrenado(channel, current);
+            this._log(`Freno de vueltas en ${channel}: ${freno}; mensaje diferido hasta ${libre}`, 'warn');
+            try { await this.sendStatus(channel, `freno: ${freno}, la vuelta queda diferida hasta ${libre}`); } catch {}
           } else if (this._isRestrictedTurn(current)) {
             if (!this.supportsGuestRuns) {
               await this.sendResponse(channel, GUEST_DECLINED_TEXT);
@@ -2424,6 +2429,61 @@ class BaseAdapter {
     if (this._vueltasHora.length >= max) return `${this._vueltasHora.length} vueltas en la última hora (tope ${max})`;
     this._vueltasHora.push(ahora);
     return null;
+  }
+
+  /** Openews (T-328): ms hasta que el freno por hora libera un lugar (0 si ya hay lugar). */
+  _frenoLibreEn(ahora = Date.now()) {
+    const max = Number(this.agentEnv && this.agentEnv.OPENEWS_MAX_VUELTAS_HORA);
+    if (!Number.isFinite(max) || max <= 0) return 0;
+    const v = (this._vueltasHora || []).filter((t) => ahora - t < 3600000).sort((a, b) => a - b);
+    if (v.length < max) return 0;
+    return Math.max(0, v[v.length - max] + 3600000 - ahora) + 1000;
+  }
+
+  /**
+   * Openews (T-328): guarda un mensaje frenado por _frenoVueltas para entregarlo cuando se libere el cupo.
+   * Orden de entrega: canales task: primero, después por hora de llegada. Un mismo mensaje (messageId) no se
+   * guarda dos veces; de una rutina queda una sola por canal (son periódicas). Devuelve la hora (HH:MMZ) estimada.
+   */
+  _diferirFrenado(channel, msg, ahora = Date.now()) {
+    if (!this._frenados) this._frenados = [];
+    const id = msg && msg.messageId;
+    const rutina = msg && msg.senderName === 'system:routine';
+    const ya = this._frenados.find((f) => (id && f.msg.messageId === id) || (rutina && f.rutina && f.channel === channel));
+    if (!ya) {
+      delete msg._queueId;
+      this._frenados.push({ channel, msg, t: msg._diferidoT || ahora, rutina });
+      msg._diferidoT = msg._diferidoT || ahora;
+      this._frenadosTotal = (this._frenadosTotal || 0) + (msg._diferidoVeces ? 0 : 1);
+      msg._diferidoVeces = (msg._diferidoVeces || 0) + 1;
+    }
+    this._frenados.sort((a, b) => (Number(!a.channel.startsWith('task:')) - Number(!b.channel.startsWith('task:'))) || (a.t - b.t));
+    const espera = this._frenoLibreEn(ahora);
+    this._programarFrenados(espera);
+    return new Date(ahora + espera).toISOString().slice(11, 16) + 'Z';
+  }
+
+  _programarFrenados(espera) {
+    if (this._frenadosTimer) clearTimeout(this._frenadosTimer);
+    this._frenadosTimer = setTimeout(() => { this._frenadosTimer = null; this._liberarFrenados(); }, Math.max(1000, espera));
+    if (this._frenadosTimer.unref) this._frenadosTimer.unref();
+  }
+
+  /** Openews (T-328): entrega los mensajes diferidos que entran en el cupo libre; el resto espera al próximo lugar. */
+  _liberarFrenados(ahora = Date.now()) {
+    if (!this._frenados || !this._frenados.length) return 0;
+    if (this._running === false) return 0;
+    const max = Number(this.agentEnv && this.agentEnv.OPENEWS_MAX_VUELTAS_HORA);
+    const usadas = (this._vueltasHora || []).filter((t) => ahora - t < 3600000).length;
+    const libres = Number.isFinite(max) && max > 0 ? Math.max(0, max - usadas) : this._frenados.length;
+    const salen = this._frenados.splice(0, libres);
+    for (const f of salen) {
+      this._log(`Entrego el mensaje diferido por el freno en ${f.channel} (${f.msg.messageId || 'sin id'}, esperó ${Math.round((ahora - f.t) / 60000)} min)`, 'info');
+      this._frenadosEntregados = (this._frenadosEntregados || 0) + 1;
+      Promise.resolve(this._dispatchMessage(f.msg)).catch((e) => this._log(`No pude entregar el diferido en ${f.channel}: ${e.message}`, 'error'));
+    }
+    if (this._frenados.length) this._programarFrenados(this._frenoLibreEn(ahora) || 60000);
+    return salen.length;
   }
 
   /**
