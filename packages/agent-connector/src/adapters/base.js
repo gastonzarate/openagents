@@ -1842,8 +1842,16 @@ class BaseAdapter {
             this._log(`Pedido de ${diferido} en ${channel} guardado para el despertador; no corro la vuelta ahora`, 'info');
           } else if (tope) {
             // Openews (T-91): tope de vueltas por día del grupo (editor y auditor comparten uno).
-            this._log(`Tope diario en ${channel}: ${tope}; mensaje descartado`, 'warn');
-            try { await this.sendStatus(channel, `tope diario: ${tope}, no corro esta vuelta`); } catch {}
+            // T-328: en un canal task: (una devolución del auditor, un pedido) no se descarta: se difiere hasta que el
+            // tope libere un lugar. Las rutinas y el supervisor relanzan solos, así que esos se siguen descartando.
+            if (String(channel || '').startsWith('task:')) {
+              const libre = this._diferirFrenado(channel, current);
+              this._log(`Tope diario en ${channel}: ${tope}; mensaje diferido hasta ${libre}`, 'warn');
+              try { await this.sendStatus(channel, `tope diario: ${tope}, la vuelta queda diferida hasta ${libre}`); } catch {}
+            } else {
+              this._log(`Tope diario en ${channel}: ${tope}; mensaje descartado`, 'warn');
+              try { await this.sendStatus(channel, `tope diario: ${tope}, no corro esta vuelta`); } catch {}
+            }
           } else if (sinTrabajo) {
             // Openews (T-91): la guarda del agente dice que no tiene trabajo; no se corre la vuelta.
             this._log(`Guarda en ${channel}: ${sinTrabajo}; mensaje descartado`, 'info');
@@ -2440,6 +2448,19 @@ class BaseAdapter {
     return Math.max(0, v[v.length - max] + 3600000 - ahora) + 1000;
   }
 
+  /** Openews (T-328): ms hasta que el tope diario del grupo libera un lugar (0 si hay lugar o no hay tope). */
+  _topeLibreEn(ahora = Date.now()) {
+    const env = this.agentEnv || {};
+    const max = Number(env.OPENEWS_TOPE_DIA);
+    const archivo = String(env.OPENEWS_TOPE_DIA_ARCHIVO || '').trim();
+    if (!Number.isFinite(max) || max <= 0 || !archivo) return 0;
+    let v = [];
+    try { const j = JSON.parse(require('fs').readFileSync(archivo, 'utf8')); if (Array.isArray(j.vueltas)) v = j.vueltas; } catch {}
+    v = v.map((x) => x && x.t).filter((t) => Number.isFinite(t) && ahora - t < 86400000).sort((a, b) => a - b);
+    if (v.length < max) return 0;
+    return Math.max(0, v[v.length - max] + 86400000 - ahora) + 1000;
+  }
+
   /**
    * Openews (T-328): guarda un mensaje frenado por _frenoVueltas para entregarlo cuando se libere el cupo.
    * Orden de entrega: canales task: primero, después por hora de llegada. Un mismo mensaje (messageId) no se
@@ -2458,7 +2479,7 @@ class BaseAdapter {
       msg._diferidoVeces = (msg._diferidoVeces || 0) + 1;
     }
     this._frenados.sort((a, b) => (Number(!a.channel.startsWith('task:')) - Number(!b.channel.startsWith('task:'))) || (a.t - b.t));
-    const espera = this._frenoLibreEn(ahora);
+    const espera = Math.max(this._frenoLibreEn(ahora), this._topeLibreEn(ahora));
     this._programarFrenados(espera);
     return new Date(ahora + espera).toISOString().slice(11, 16) + 'Z';
   }
@@ -2476,13 +2497,13 @@ class BaseAdapter {
     const max = Number(this.agentEnv && this.agentEnv.OPENEWS_MAX_VUELTAS_HORA);
     const usadas = (this._vueltasHora || []).filter((t) => ahora - t < 3600000).length;
     const libres = Number.isFinite(max) && max > 0 ? Math.max(0, max - usadas) : this._frenados.length;
-    const salen = this._frenados.splice(0, libres);
+    const salen = this._topeLibreEn(ahora) > 0 ? [] : this._frenados.splice(0, libres);
     for (const f of salen) {
       this._log(`Entrego el mensaje diferido por el freno en ${f.channel} (${f.msg.messageId || 'sin id'}, esperó ${Math.round((ahora - f.t) / 60000)} min)`, 'info');
       this._frenadosEntregados = (this._frenadosEntregados || 0) + 1;
       Promise.resolve(this._dispatchMessage(f.msg)).catch((e) => this._log(`No pude entregar el diferido en ${f.channel}: ${e.message}`, 'error'));
     }
-    if (this._frenados.length) this._programarFrenados(this._frenoLibreEn(ahora) || 60000);
+    if (this._frenados.length) this._programarFrenados(Math.max(this._frenoLibreEn(ahora), this._topeLibreEn(ahora)) || 60000);
     return salen.length;
   }
 
