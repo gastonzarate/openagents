@@ -1835,7 +1835,7 @@ class BaseAdapter {
           // Openews (T-276): la previa de un dato con hora (scripts/v2/previa.js, «[previa]», máx. previa.max_dia en 24 h)
           // no pasa por el freno por hora: si se descarta no se repite y el dato sale sin previa. Sí cuenta en el tope diario.
           const esPrevia = /previa$/.test(String(current.senderName || current.sender_name || '')) && /^@\S+ \[previa\]/.test(String(current.content || ''));
-          const freno = diferido || sinTrabajo || tope || esPrevia ? null : this._frenoVueltas();
+          const freno = diferido || sinTrabajo || tope || esPrevia ? null : this._frenoVueltas(Date.now(), channel);
           if (!diferido && !sinTrabajo && !tope && !freno) this._topeDia(Date.now(), true);
           if (diferido) {
             // Openews (T-91): el pedido de este remitente no despierta al agente; lo entrega el despertador.
@@ -2430,20 +2430,39 @@ class BaseAdapter {
    * en los últimos 60 minutos. Devuelve el motivo si hay que frenar (y no cuenta la vuelta) o null si corre
    * (y la cuenta). Sin la variable, nunca frena.
    */
-  _frenoVueltas(ahora = Date.now()) {
+  _frenoVueltas(ahora = Date.now(), channel = null) {
     const max = Number(this.agentEnv && this.agentEnv.OPENEWS_MAX_VUELTAS_HORA);
     if (!Number.isFinite(max) || max <= 0) return null;
-    this._vueltasHora = (this._vueltasHora || []).filter((t) => ahora - t < 3600000);
-    if (this._vueltasHora.length >= max) return `${this._vueltasHora.length} vueltas en la última hora (tope ${max})`;
-    this._vueltasHora.push(ahora);
+    const v = this._vueltasDe(channel, ahora);
+    if (v.length >= max) return `${v.length} vueltas en la última hora${this._frenoPorCanal() ? ` en ${channel}` : ''} (tope ${max})`;
+    v.push(ahora);
     return null;
   }
 
+  /**
+   * Openews (T-325, decisión del lead 17/12): con OPENEWS_MAX_VUELTAS_HORA_POR=canal el freno por hora cuenta por
+   * instancia (cada canal: routines:editor-pN, cada task:) y no por agente. Sin la variable, un solo cupo por agente.
+   */
+  _frenoPorCanal() {
+    return String((this.agentEnv && this.agentEnv.OPENEWS_MAX_VUELTAS_HORA_POR) || '').trim() === 'canal';
+  }
+
+  /** Openews (T-325): las vueltas de la última hora del cupo de ese canal (o del agente), ya filtradas. */
+  _vueltasDe(channel, ahora = Date.now()) {
+    if (!this._frenoPorCanal()) {
+      this._vueltasHora = (this._vueltasHora || []).filter((t) => ahora - t < 3600000);
+      return this._vueltasHora;
+    }
+    if (!this._vueltasHoraPor) this._vueltasHoraPor = {};
+    const k = String(channel || '');
+    return (this._vueltasHoraPor[k] = (this._vueltasHoraPor[k] || []).filter((t) => ahora - t < 3600000));
+  }
+
   /** Openews (T-328): ms hasta que el freno por hora libera un lugar (0 si ya hay lugar). */
-  _frenoLibreEn(ahora = Date.now()) {
+  _frenoLibreEn(ahora = Date.now(), channel = null) {
     const max = Number(this.agentEnv && this.agentEnv.OPENEWS_MAX_VUELTAS_HORA);
     if (!Number.isFinite(max) || max <= 0) return 0;
-    const v = (this._vueltasHora || []).filter((t) => ahora - t < 3600000).sort((a, b) => a - b);
+    const v = [...this._vueltasDe(channel, ahora)].sort((a, b) => a - b);
     if (v.length < max) return 0;
     return Math.max(0, v[v.length - max] + 3600000 - ahora) + 1000;
   }
@@ -2479,7 +2498,7 @@ class BaseAdapter {
       msg._diferidoVeces = (msg._diferidoVeces || 0) + 1;
     }
     this._frenados.sort((a, b) => (Number(!a.channel.startsWith('task:')) - Number(!b.channel.startsWith('task:'))) || (a.t - b.t));
-    const espera = Math.max(this._frenoLibreEn(ahora), this._topeLibreEn(ahora));
+    const espera = Math.max(this._frenoLibreEn(ahora, channel), this._topeLibreEn(ahora));
     this._programarFrenados(espera);
     return new Date(ahora + espera).toISOString().slice(11, 16) + 'Z';
   }
@@ -2494,16 +2513,28 @@ class BaseAdapter {
   _liberarFrenados(ahora = Date.now()) {
     if (!this._frenados || !this._frenados.length) return 0;
     if (this._running === false) return 0;
+    if (this._topeLibreEn(ahora) > 0) { this._programarFrenados(this._topeLibreEn(ahora)); return 0; }
     const max = Number(this.agentEnv && this.agentEnv.OPENEWS_MAX_VUELTAS_HORA);
-    const usadas = (this._vueltasHora || []).filter((t) => ahora - t < 3600000).length;
-    const libres = Number.isFinite(max) && max > 0 ? Math.max(0, max - usadas) : this._frenados.length;
-    const salen = this._topeLibreEn(ahora) > 0 ? [] : this._frenados.splice(0, libres);
+    const conFreno = Number.isFinite(max) && max > 0;
+    // T-325: cupo libre por canal (o uno del agente); los diferidos ya vienen ordenados (task: primero).
+    const libres = new Map();
+    const salen = [];
+    const quedan = [];
+    for (const f of this._frenados) {
+      const k = this._frenoPorCanal() ? f.channel : '*';
+      if (!libres.has(k)) libres.set(k, conFreno ? Math.max(0, max - this._vueltasDe(f.channel, ahora).length) : Infinity);
+      if (libres.get(k) > 0) { libres.set(k, libres.get(k) - 1); salen.push(f); } else quedan.push(f);
+    }
+    this._frenados = quedan;
     for (const f of salen) {
       this._log(`Entrego el mensaje diferido por el freno en ${f.channel} (${f.msg.messageId || 'sin id'}, esperó ${Math.round((ahora - f.t) / 60000)} min)`, 'info');
       this._frenadosEntregados = (this._frenadosEntregados || 0) + 1;
       Promise.resolve(this._dispatchMessage(f.msg)).catch((e) => this._log(`No pude entregar el diferido en ${f.channel}: ${e.message}`, 'error'));
     }
-    if (this._frenados.length) this._programarFrenados(Math.max(this._frenoLibreEn(ahora), this._topeLibreEn(ahora)) || 60000);
+    if (this._frenados.length) {
+      const espera = Math.min(...this._frenados.map((f) => this._frenoLibreEn(ahora, f.channel) || 60000));
+      this._programarFrenados(espera);
+    }
     return salen.length;
   }
 
