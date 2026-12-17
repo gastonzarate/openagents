@@ -1836,24 +1836,16 @@ class BaseAdapter {
           // diferido del mismo canal saldría después y la noticia se auditaría dos veces.
           const juntado = diferido ? null : this._juntarConDiferido(channel, current);
           const sinTrabajo = diferido || juntado ? null : await this._frenoVueltasGuarda(channel);
-          const tope = diferido || juntado || sinTrabajo ? null : this._topeDia(Date.now(), false, channel);
           // Openews (T-276): la previa de un dato con hora (scripts/v2/previa.js, «[previa]», máx. previa.max_dia en 24 h)
-          // no pasa por el freno por hora: si se descarta no se repite y el dato sale sin previa. Sí cuenta en el tope diario.
+          // no pasa por el freno por hora: si se descarta no se repite y el dato sale sin previa.
+          // T-412 (Gastón 17/12, «quitalo y nunca lo vuelvas a poner»): no hay tope diario de vueltas; solo el freno por hora.
           const esPrevia = /previa$/.test(String(current.senderName || current.sender_name || '')) && /^@\S+ \[previa\]/.test(String(current.content || ''));
-          const freno = diferido || juntado || sinTrabajo || tope || esPrevia ? null : this._frenoVueltas(Date.now(), channel);
-          if (!diferido && !juntado && !sinTrabajo && !tope && !freno) this._topeDia(Date.now(), true, channel);
+          const freno = diferido || juntado || sinTrabajo || esPrevia ? null : this._frenoVueltas(Date.now(), channel);
           if (juntado) {
             this._log(`Ya hay un diferido en ${channel}: el mensaje nuevo se junta con él (sale hacia ${juntado})`, 'info');
           } else if (diferido) {
             // Openews (T-91): el pedido de este remitente no despierta al agente; lo entrega el despertador.
             this._log(`Pedido de ${diferido} en ${channel} guardado para el despertador; no corro la vuelta ahora`, 'info');
-          } else if (tope) {
-            // Openews (T-91): tope de vueltas por día del grupo (editor y auditor comparten uno).
-            // T-328/T-325 (lead 17/12): lo frenado nunca se descarta, tampoco una rutina: se difiere hasta que el tope
-            // libere un lugar (de una rutina queda una sola por canal, ver _diferirFrenado).
-            const libre = this._diferirFrenado(channel, current);
-            this._log(`Tope diario en ${channel}: ${tope}; mensaje diferido hasta ${libre}`, 'warn');
-            try { await this.sendStatus(channel, `tope diario: ${tope}, la vuelta queda diferida hasta ${libre}`); } catch {}
           } else if (sinTrabajo) {
             // Openews (T-91): la guarda del agente dice que no tiene trabajo; no se corre la vuelta.
             this._log(`Guarda en ${channel}: ${sinTrabajo}; mensaje descartado`, 'info');
@@ -2470,28 +2462,6 @@ class BaseAdapter {
   }
 
   /**
-   * Openews (T-325, lead 17/12): con OPENEWS_TOPE_DIA_POR=canal el tope diario cuenta por instancia (las vueltas de
-   * ese canal en el archivo del grupo), no por grupo. Sin la variable, uno solo para todo el grupo.
-   */
-  _topePorCanal() {
-    return String((this.agentEnv && this.agentEnv.OPENEWS_TOPE_DIA_POR) || '').trim() === 'canal';
-  }
-
-  /** Openews (T-328): ms hasta que el tope diario (del grupo o del canal) libera un lugar (0 si hay lugar o no hay tope). */
-  _topeLibreEn(ahora = Date.now(), channel = null) {
-    const env = this.agentEnv || {};
-    const max = Number(env.OPENEWS_TOPE_DIA);
-    const archivo = String(env.OPENEWS_TOPE_DIA_ARCHIVO || '').trim();
-    if (!Number.isFinite(max) || max <= 0 || !archivo) return 0;
-    let v = [];
-    try { const j = JSON.parse(require('fs').readFileSync(archivo, 'utf8')); if (Array.isArray(j.vueltas)) v = j.vueltas; } catch {}
-    if (this._topePorCanal()) v = v.filter((x) => x && x.canal === String(channel || ''));
-    v = v.map((x) => x && x.t).filter((t) => Number.isFinite(t) && ahora - t < 86400000).sort((a, b) => a - b);
-    if (v.length < max) return 0;
-    return Math.max(0, v[v.length - max] + 86400000 - ahora) + 1000;
-  }
-
-  /**
    * Openews (T-328): guarda un mensaje frenado por _frenoVueltas para entregarlo cuando se libere el cupo.
    * Orden de entrega: canales task: primero, después por hora de llegada. Un mismo mensaje (messageId) no se
    * guarda dos veces; de una rutina queda una sola por canal (son periódicas). Devuelve la hora (HH:MMZ) estimada.
@@ -2525,7 +2495,7 @@ class BaseAdapter {
     }
     this._frenados.sort((a, b) => (Number(!a.channel.startsWith('task:')) - Number(!b.channel.startsWith('task:'))) || (a.t - b.t));
     this._guardarFrenados();
-    const espera = Math.max(this._frenoLibreEn(ahora, channel), this._topeLibreEn(ahora, channel));
+    const espera = this._frenoLibreEn(ahora, channel);
     this._programarFrenados(espera);
     return new Date(ahora + espera).toISOString().slice(11, 16) + 'Z';
   }
@@ -2604,7 +2574,6 @@ class BaseAdapter {
   _liberarFrenados(ahora = Date.now()) {
     if (!this._frenados || !this._frenados.length) return 0;
     if (this._running === false) return 0;
-    if (!this._topePorCanal() && this._topeLibreEn(ahora) > 0) { this._programarFrenados(this._topeLibreEn(ahora)); return 0; }
     const max = Number(this.agentEnv && this.agentEnv.OPENEWS_MAX_VUELTAS_HORA);
     const conFreno = Number.isFinite(max) && max > 0;
     // T-325: cupo libre por canal (o uno del agente); los diferidos ya vienen ordenados (task: primero).
@@ -2620,8 +2589,6 @@ class BaseAdapter {
     let porLugar = false;
     for (const f of this._frenados) {
       if (lugar <= 0) { quedan.push(f); porLugar = true; continue; }
-      // T-325: con el tope diario por canal, el que tiene su tope lleno espera sin frenar a los otros.
-      if (this._topePorCanal() && this._topeLibreEn(ahora, f.channel) > 0) { quedan.push(f); continue; }
       const k = this._frenoPorCanal() ? f.channel : '*';
       if (!libres.has(k)) libres.set(k, conFreno ? Math.max(0, max - this._vueltasDe(f.channel, ahora).length) : Infinity);
       if (libres.get(k) > 0) { libres.set(k, libres.get(k) - 1); salen.push(f); lugar--; } else quedan.push(f);
@@ -2634,7 +2601,7 @@ class BaseAdapter {
       Promise.resolve(this._entregarDiferido(f)).catch((e) => this._log(`No pude entregar el diferido en ${f.channel}: ${e.message}`, 'error'));
     }
     if (this._frenados.length) {
-      const espera = Math.min(...this._frenados.map((f) => Math.max(this._frenoLibreEn(ahora, f.channel), this._topeLibreEn(ahora, f.channel)) || 60000));
+      const espera = Math.min(...this._frenados.map((f) => this._frenoLibreEn(ahora, f.channel) || 60000));
       this._programarFrenados(porLugar ? Math.min(espera, 60000) : espera);
     }
     return salen.length;
@@ -2694,35 +2661,6 @@ class BaseAdapter {
     } catch (e) {
       this._log(`Guarda en ${channel} falló (${e.message}): corro la vuelta igual`, 'warn');
     }
-    return null;
-  }
-
-  /**
-   * Openews (T-91): tope de vueltas en 24 horas compartido por un grupo de agentes (editor y auditor). Con
-   * OPENEWS_TOPE_DIA (número) y OPENEWS_TOPE_DIA_ARCHIVO (JSON con los inicios de las vueltas del grupo, que
-   * comparten los agentes del grupo). Devuelve el motivo si el grupo llegó al tope, o null. Con `registrar` cuenta
-   * la vuelta. Si el archivo no se puede leer, cuenta desde cero (no frena por un archivo roto).
-   */
-  _topeDia(ahora = Date.now(), registrar = false, channel = null) {
-    const env = this.agentEnv || {};
-    const max = Number(env.OPENEWS_TOPE_DIA);
-    const archivo = String(env.OPENEWS_TOPE_DIA_ARCHIVO || '').trim();
-    if (!Number.isFinite(max) || max <= 0 || !archivo) return null;
-    const fs = require('fs');
-    let vueltas = [];
-    try { const j = JSON.parse(fs.readFileSync(archivo, 'utf8')); if (Array.isArray(j.vueltas)) vueltas = j.vueltas; } catch {}
-    vueltas = vueltas.filter((v) => v && Number.isFinite(v.t) && ahora - v.t < 86400000);
-    if (!registrar) {
-      // T-325: por instancia, solo las vueltas de este canal (las anteriores sin `canal` no cuentan para nadie).
-      const n = this._topePorCanal() ? vueltas.filter((v) => v.canal === String(channel || '')).length : vueltas.length;
-      return n >= max ? `${n} vueltas ${this._topePorCanal() ? `en ${channel}` : 'del grupo'} en 24 h (tope ${max})` : null;
-    }
-    vueltas.push({ t: ahora, agente: this.agentName || null, canal: channel ? String(channel) : null });
-    try {
-      const tmp = `${archivo}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ vueltas }));
-      fs.renameSync(tmp, archivo);
-    } catch (e) { this._log(`Tope diario: no pude escribir ${archivo}: ${e.message}`, 'warn'); }
     return null;
   }
 
