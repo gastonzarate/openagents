@@ -2499,7 +2499,18 @@ class BaseAdapter {
     // rutina los pedidos de @redaccion y los saca de su archivo, así que uno con otro texto no se puede perder.
     const ya = this._frenados.find((f) => (id && f.msg.messageId === id)
       || (rutina && f.rutina && f.channel === channel && String(f.msg.content || '') === String((msg && msg.content) || '')));
-    if (!ya) {
+    // T-325 (lead 17/12 18:29): un canal task: guarda un solo diferido. Cada recordatorio de revision.js (cada 5-20 min)
+    // traía otro messageId y sumaba una copia: frenados-auditor.json llegó a 330 para 22 noticias. Queda el mensaje más
+    // nuevo (trae el hilo reciente) con la hora del primero, así la noticia conserva su lugar en la cola (más vieja primero).
+    const mismoTask = !ya && String(channel || '').startsWith('task:') ? this._frenados.find((f) => f.channel === channel) : null;
+    if (mismoTask) {
+      delete msg._queueId;
+      msg._diferidoT = Math.min(mismoTask.t, msg._diferidoT || ahora);
+      msg._diferidoVeces = (mismoTask.msg._diferidoVeces || 1) + 1;
+      mismoTask.msg = msg;
+      mismoTask.t = msg._diferidoT;
+      this._frenadosJuntados = (this._frenadosJuntados || 0) + 1;
+    } else if (!ya) {
       delete msg._queueId;
       this._frenados.push({ channel, msg, t: msg._diferidoT || ahora, rutina });
       msg._diferidoT = msg._diferidoT || ahora;
@@ -2537,12 +2548,32 @@ class BaseAdapter {
     let lista = [];
     try { const j = JSON.parse(require('fs').readFileSync(archivo, 'utf8')); if (Array.isArray(j.frenados)) lista = j.frenados; } catch { return 0; }
     const ids = new Set((this._frenados || []).map((f) => f.msg && f.msg.messageId).filter(Boolean));
-    const recuperados = lista.filter((f) => f && f.msg && typeof f.channel === 'string' && Number.isFinite(f.t) && ahora - f.t < 86400000
+    // T-325 (lead 17/12): lo de un canal task: (una noticia sin auditar o una devolución) no vence a las 24 h: una noticia
+    // vieja ya no lleva video pero se audita igual para la web. Hasta 7 días; las rutinas, 24 h (se relanzan solas).
+    const vence = (f) => (f.channel.startsWith('task:') ? 7 * 86400000 : 86400000);
+    let recuperados = lista.filter((f) => f && f.msg && typeof f.channel === 'string' && Number.isFinite(f.t) && ahora - f.t < vence(f)
       && !(f.msg.messageId && ids.has(f.msg.messageId)));
+    // Un solo diferido por canal task: (el más nuevo, con la hora del primero), también para un archivo viejo con copias.
+    const porTask = new Map();
+    for (const f of [...(this._frenados || []).filter((x) => x.channel.startsWith('task:')), ...recuperados]) {
+      if (!f.channel.startsWith('task:')) continue;
+      const p = porTask.get(f.channel);
+      if (!p) { porTask.set(f.channel, f); continue; }
+      const t = Math.min(p.t, f.t);
+      const nuevo = Date.parse(f.msg.createdAt || 0) >= Date.parse(p.msg.createdAt || 0) ? f : p;
+      nuevo.t = t; nuevo.msg._diferidoT = t;
+      porTask.set(f.channel, nuevo);
+    }
+    const yaEnMemoria = new Set((this._frenados || []).filter((x) => x.channel.startsWith('task:')).map((x) => x.channel));
+    recuperados = recuperados.filter((f) => !f.channel.startsWith('task:') || (porTask.get(f.channel) === f && !yaEnMemoria.has(f.channel)));
+    for (const x of this._frenados || []) if (x.channel.startsWith('task:') && porTask.get(x.channel) !== x) {
+      const g = porTask.get(x.channel); x.msg = g.msg; x.t = g.t;
+    }
     if (!recuperados.length) return 0;
     this._frenados = [...(this._frenados || []), ...recuperados];
     this._frenados.sort((a, b) => (Number(!a.channel.startsWith('task:')) - Number(!b.channel.startsWith('task:'))) || (a.t - b.t));
-    this._log(`Recuperé ${recuperados.length} mensaje(s) diferido(s) de ${archivo}`, 'info');
+    this._log(`Recuperé ${recuperados.length} mensaje(s) diferido(s) de ${archivo} (había ${lista.length})`, 'info');
+    if (recuperados.length !== lista.length) this._guardarFrenados();
     this._programarFrenados(1000);
     return recuperados.length;
   }
@@ -2564,12 +2595,20 @@ class BaseAdapter {
     const libres = new Map();
     const salen = [];
     const quedan = [];
+    // T-325 (lead 17/12 18:29): con OPENEWS_DIFERIDOS_A_LA_VEZ, como mucho esas vueltas del agente a la vez al liberar
+    // (al subir el tope del auditor de 45 a 90 salían 22 diferidos juntos y Kiro responde 429 con más de ~10 a la vez).
+    // Los que no entran salen a medida que terminan las vueltas en curso, en el mismo orden (task: y más viejo primero).
+    const aLaVez = Number(this.agentEnv && this.agentEnv.OPENEWS_DIFERIDOS_A_LA_VEZ);
+    let lugar = Number.isFinite(aLaVez) && aLaVez > 0
+      ? Math.max(0, aLaVez - Object.keys(this._channelRunGeneration || {}).length) : Infinity;
+    let porLugar = false;
     for (const f of this._frenados) {
+      if (lugar <= 0) { quedan.push(f); porLugar = true; continue; }
       // T-325: con el tope diario por canal, el que tiene su tope lleno espera sin frenar a los otros.
       if (this._topePorCanal() && this._topeLibreEn(ahora, f.channel) > 0) { quedan.push(f); continue; }
       const k = this._frenoPorCanal() ? f.channel : '*';
       if (!libres.has(k)) libres.set(k, conFreno ? Math.max(0, max - this._vueltasDe(f.channel, ahora).length) : Infinity);
-      if (libres.get(k) > 0) { libres.set(k, libres.get(k) - 1); salen.push(f); } else quedan.push(f);
+      if (libres.get(k) > 0) { libres.set(k, libres.get(k) - 1); salen.push(f); lugar--; } else quedan.push(f);
     }
     this._frenados = quedan;
     if (salen.length) this._guardarFrenados();
@@ -2580,7 +2619,7 @@ class BaseAdapter {
     }
     if (this._frenados.length) {
       const espera = Math.min(...this._frenados.map((f) => Math.max(this._frenoLibreEn(ahora, f.channel), this._topeLibreEn(ahora, f.channel)) || 60000));
-      this._programarFrenados(espera);
+      this._programarFrenados(porLugar ? Math.min(espera, 60000) : espera);
     }
     return salen.length;
   }
