@@ -1831,14 +1831,20 @@ class BaseAdapter {
           this._stoppingChannels.delete(channel);
           this._channelTriggerId[channel] = current.messageId || null;
           const diferido = this._diferirPedido(current, channel);
-          const sinTrabajo = diferido ? null : await this._frenoVueltasGuarda(channel);
-          const tope = diferido || sinTrabajo ? null : this._topeDia(Date.now(), false, channel);
+          // T-325 (lead 17/12 18:44): si el canal task: ya tiene un diferido, el mensaje nuevo se junta con él y sale
+          // por _liberarFrenados (de a OPENEWS_DIFERIDOS_A_LA_VEZ, la más vieja primero): si corriera directo, el
+          // diferido del mismo canal saldría después y la noticia se auditaría dos veces.
+          const juntado = diferido ? null : this._juntarConDiferido(channel, current);
+          const sinTrabajo = diferido || juntado ? null : await this._frenoVueltasGuarda(channel);
+          const tope = diferido || juntado || sinTrabajo ? null : this._topeDia(Date.now(), false, channel);
           // Openews (T-276): la previa de un dato con hora (scripts/v2/previa.js, «[previa]», máx. previa.max_dia en 24 h)
           // no pasa por el freno por hora: si se descarta no se repite y el dato sale sin previa. Sí cuenta en el tope diario.
           const esPrevia = /previa$/.test(String(current.senderName || current.sender_name || '')) && /^@\S+ \[previa\]/.test(String(current.content || ''));
-          const freno = diferido || sinTrabajo || tope || esPrevia ? null : this._frenoVueltas(Date.now(), channel);
-          if (!diferido && !sinTrabajo && !tope && !freno) this._topeDia(Date.now(), true, channel);
-          if (diferido) {
+          const freno = diferido || juntado || sinTrabajo || tope || esPrevia ? null : this._frenoVueltas(Date.now(), channel);
+          if (!diferido && !juntado && !sinTrabajo && !tope && !freno) this._topeDia(Date.now(), true, channel);
+          if (juntado) {
+            this._log(`Ya hay un diferido en ${channel}: el mensaje nuevo se junta con él (sale hacia ${juntado})`, 'info');
+          } else if (diferido) {
             // Openews (T-91): el pedido de este remitente no despierta al agente; lo entrega el despertador.
             this._log(`Pedido de ${diferido} en ${channel} guardado para el despertador; no corro la vuelta ahora`, 'info');
           } else if (tope) {
@@ -2582,6 +2588,16 @@ class BaseAdapter {
     if (this._frenadosTimer) clearTimeout(this._frenadosTimer);
     this._frenadosTimer = setTimeout(() => { this._frenadosTimer = null; this._liberarFrenados(); }, Math.max(1000, espera));
     if (this._frenadosTimer.unref) this._frenadosTimer.unref();
+  }
+
+  /**
+   * Openews (T-325, lead 17/12 18:44): si el canal task: ya tiene un diferido, junta el mensaje nuevo con él (queda el
+   * más nuevo, con la hora del primero) y devuelve la hora estimada de salida; si no, null y el mensaje sigue su camino.
+   */
+  _juntarConDiferido(channel, msg) {
+    if (!String(channel || '').startsWith('task:')) return null;
+    if (!(this._frenados || []).some((f) => f.channel === channel)) return null;
+    return this._diferirFrenado(channel, msg);
   }
 
   /** Openews (T-328): entrega los mensajes diferidos que entran en el cupo libre; el resto espera al próximo lugar. */
