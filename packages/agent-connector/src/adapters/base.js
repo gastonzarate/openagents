@@ -2642,16 +2642,16 @@ class BaseAdapter {
 
   /**
    * Openews (T-325, lead 17/12 18:59): con OPENEWS_GUARDA_DIFERIDO (script de node y sus argumentos), antes de entregar un
-   * diferido de un canal task: corre `<script> <canal> <createdAt del mensaje>`. Si sale con 3, esa versión de la noticia ya
-   * se auditó después del mensaje: se descarta sin gastar vuelta (17/12: unos 11 de 15 diferidos salían para una versión
-   * ya auditada). Con otra salida, un error o sin fecha, se entrega: ante la duda, la noticia se audita.
+   * diferido de un canal task: corre `<script> <canal> <createdAt del mensaje>`. Si sale con 3, la versión actual de la
+   * noticia ya tiene auditoría: se descarta sin gastar vuelta (17/12: 11 de 15 vueltas del auditor terminaban sin_trabajo
+   * por eso). Con otra salida o un error, se entrega: ante la duda, la noticia se audita.
    * `correr` (para las pruebas): async (argv) => { status, stdout }.
    */
   async _entregarDiferido(f, correr) {
     const guarda = String((this.agentEnv && this.agentEnv.OPENEWS_GUARDA_DIFERIDO) || '').trim();
     const creado = f && f.msg && (f.msg.createdAt || f.msg.created_at);
-    if (guarda && String(f.channel || '').startsWith('task:') && creado) {
-      const argv = [...guarda.split(/\s+/), f.channel, String(creado)];
+    if (guarda && String(f.channel || '').startsWith('task:')) {
+      const argv = [...guarda.split(/\s+/), f.channel, String(creado || '')];
       let r = null;
       try {
         r = await (correr ? correr(argv) : new Promise((resolve) => {
