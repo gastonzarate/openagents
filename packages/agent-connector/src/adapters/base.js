@@ -2631,13 +2631,44 @@ class BaseAdapter {
     for (const f of salen) {
       this._log(`Entrego el mensaje diferido por el freno en ${f.channel} (${f.msg.messageId || 'sin id'}, esperó ${Math.round((ahora - f.t) / 60000)} min)`, 'info');
       this._frenadosEntregados = (this._frenadosEntregados || 0) + 1;
-      Promise.resolve(this._dispatchMessage(f.msg)).catch((e) => this._log(`No pude entregar el diferido en ${f.channel}: ${e.message}`, 'error'));
+      Promise.resolve(this._entregarDiferido(f)).catch((e) => this._log(`No pude entregar el diferido en ${f.channel}: ${e.message}`, 'error'));
     }
     if (this._frenados.length) {
       const espera = Math.min(...this._frenados.map((f) => Math.max(this._frenoLibreEn(ahora, f.channel), this._topeLibreEn(ahora, f.channel)) || 60000));
       this._programarFrenados(porLugar ? Math.min(espera, 60000) : espera);
     }
     return salen.length;
+  }
+
+  /**
+   * Openews (T-325, lead 17/12 18:59): con OPENEWS_GUARDA_DIFERIDO (script de node y sus argumentos), antes de entregar un
+   * diferido de un canal task: corre `<script> <canal> <createdAt del mensaje>`. Si sale con 3, esa versión de la noticia ya
+   * se auditó después del mensaje: se descarta sin gastar vuelta (17/12: unos 11 de 15 diferidos salían para una versión
+   * ya auditada). Con otra salida, un error o sin fecha, se entrega: ante la duda, la noticia se audita.
+   * `correr` (para las pruebas): async (argv) => { status, stdout }.
+   */
+  async _entregarDiferido(f, correr) {
+    const guarda = String((this.agentEnv && this.agentEnv.OPENEWS_GUARDA_DIFERIDO) || '').trim();
+    const creado = f && f.msg && (f.msg.createdAt || f.msg.created_at);
+    if (guarda && String(f.channel || '').startsWith('task:') && creado) {
+      const argv = [...guarda.split(/\s+/), f.channel, String(creado)];
+      let r = null;
+      try {
+        r = await (correr ? correr(argv) : new Promise((resolve) => {
+          require('child_process').execFile(process.execPath, argv, { env: { ...process.env, ...this.agentEnv }, encoding: 'utf8', timeout: 60000 },
+            (err, stdout) => resolve({ status: err ? (typeof err.code === 'number' ? err.code : -1) : 0, stdout }));
+        }));
+      } catch (e) { this._log(`Guarda del diferido en ${f.channel} falló (${e.message}): lo entrego igual`, 'warn'); }
+      if (r && r.status === 3) {
+        this._frenadosYaAuditados = (this._frenadosYaAuditados || 0) + 1;
+        this._log(`Diferido en ${f.channel} descartado sin vuelta: ${String(r.stdout || '').trim() || 'versión ya auditada'}`, 'info');
+        if (this._frenados && this._frenados.length) this._programarFrenados(1000);
+        return false;
+      }
+      if (r && r.status !== 0) this._log(`Guarda del diferido en ${f.channel} salió con ${r.status}: lo entrego igual`, 'warn');
+    }
+    await this._dispatchMessage(f.msg);
+    return true;
   }
 
   /**
