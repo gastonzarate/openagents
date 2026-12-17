@@ -510,6 +510,7 @@ class BaseAdapter {
 
   async run() {
     this._running = true;
+    try { this._cargarFrenados(); } catch {}
 
     // Announce agent to workspace
     await this._joinWorkspace();
@@ -2506,9 +2507,44 @@ class BaseAdapter {
       msg._diferidoVeces = (msg._diferidoVeces || 0) + 1;
     }
     this._frenados.sort((a, b) => (Number(!a.channel.startsWith('task:')) - Number(!b.channel.startsWith('task:'))) || (a.t - b.t));
+    this._guardarFrenados();
     const espera = Math.max(this._frenoLibreEn(ahora, channel), this._topeLibreEn(ahora, channel));
     this._programarFrenados(espera);
     return new Date(ahora + espera).toISOString().slice(11, 16) + 'Z';
+  }
+
+  /**
+   * Openews (T-325): con OPENEWS_FRENADOS_ARCHIVO los diferidos también quedan en disco (JSON, escritura atómica), así un
+   * reinicio del conector no los pierde (17/12 00:42Z se perdieron las auditorías diferidas de la 306 y la 317).
+   */
+  _guardarFrenados() {
+    const archivo = String((this.agentEnv && this.agentEnv.OPENEWS_FRENADOS_ARCHIVO) || '').trim();
+    if (!archivo) return;
+    const fs = require('fs');
+    try {
+      const datos = (this._frenados || []).map((f) => ({ channel: f.channel, t: f.t, rutina: f.rutina, msg: f.msg }));
+      const tmp = `${archivo}.${process.pid}.tmp`;
+      fs.mkdirSync(require('path').dirname(archivo), { recursive: true });
+      fs.writeFileSync(tmp, JSON.stringify({ frenados: datos }));
+      fs.renameSync(tmp, archivo);
+    } catch (e) { this._log(`No pude guardar los diferidos en ${archivo}: ${e.message}`, 'warn'); }
+  }
+
+  /** Openews (T-325): al arrancar, recupera los diferidos del archivo (los de más de 24 h se descartan) y los programa. */
+  _cargarFrenados(ahora = Date.now()) {
+    const archivo = String((this.agentEnv && this.agentEnv.OPENEWS_FRENADOS_ARCHIVO) || '').trim();
+    if (!archivo) return 0;
+    let lista = [];
+    try { const j = JSON.parse(require('fs').readFileSync(archivo, 'utf8')); if (Array.isArray(j.frenados)) lista = j.frenados; } catch { return 0; }
+    const ids = new Set((this._frenados || []).map((f) => f.msg && f.msg.messageId).filter(Boolean));
+    const recuperados = lista.filter((f) => f && f.msg && typeof f.channel === 'string' && Number.isFinite(f.t) && ahora - f.t < 86400000
+      && !(f.msg.messageId && ids.has(f.msg.messageId)));
+    if (!recuperados.length) return 0;
+    this._frenados = [...(this._frenados || []), ...recuperados];
+    this._frenados.sort((a, b) => (Number(!a.channel.startsWith('task:')) - Number(!b.channel.startsWith('task:'))) || (a.t - b.t));
+    this._log(`Recuperé ${recuperados.length} mensaje(s) diferido(s) de ${archivo}`, 'info');
+    this._programarFrenados(1000);
+    return recuperados.length;
   }
 
   _programarFrenados(espera) {
@@ -2536,6 +2572,7 @@ class BaseAdapter {
       if (libres.get(k) > 0) { libres.set(k, libres.get(k) - 1); salen.push(f); } else quedan.push(f);
     }
     this._frenados = quedan;
+    if (salen.length) this._guardarFrenados();
     for (const f of salen) {
       this._log(`Entrego el mensaje diferido por el freno en ${f.channel} (${f.msg.messageId || 'sin id'}, esperó ${Math.round((ahora - f.t) / 60000)} min)`, 'info');
       this._frenadosEntregados = (this._frenadosEntregados || 0) + 1;
