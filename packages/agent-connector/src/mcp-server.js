@@ -805,7 +805,7 @@ class McpServer {
   }
 
   async _dispatch(name, args) {
-    if (this.disabledTools.has(name)) throw new Error(`Tool disabled for this agent: ${name}`);
+    if (this.disabledTools?.has(name)) throw new Error(`Tool disabled for this agent: ${name}`);
     const text = (t) => ({ content: [{ type: 'text', text: t }] });
     const image = (data, mime) => ({ content: [{ type: 'image', data, mimeType: mime }] });
 

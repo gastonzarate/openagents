@@ -214,28 +214,6 @@ function parseHermesModels(text) {
 }
 
 /**
- * `kiro-cli chat --list-models`: a header, then one model per line as
- * "id  <n>x credits  description", the default marked with "*". The id is
- * what `--model` takes; the credit multiplier goes in the label because it is
- * what tells two models apart on cost. "auto" stays: unlike the picker's own
- * "Default" (no --model, so the agent profile's model), it forces Kiro's
- * per-task choice.
- */
-function parseKiroModels(text) {
-  const seen = new Map();
-  // eslint-disable-next-line no-control-regex
-  const clean = String(text || '').replace(/\x1b\[[0-9;]*m/g, '');
-  for (const raw of clean.split(/\r?\n/)) {
-    const m = raw.match(/^\s*\*?\s*(\S+)\s+(\d+(?:\.\d+)?x) credits\b/);
-    if (!m) continue;
-    const id = cleanId(m[1]);
-    if (!id || seen.has(id)) continue;
-    seen.set(id, { id, label: cleanLabel(`${id} · ${m[2]}`, id) });
-  }
-  return [...seen.values()].slice(0, MAX_MODELS);
-}
-
-/**
  * Pi --list-models prints the configured providers' catalog as a table, not a
  * per-model subscription entitlement check. Qualify ids so identical model
  * names on different signed-in providers remain selectable without ambiguity.
@@ -323,13 +301,6 @@ const LISTERS = {
     timeoutMs: 45_000,
     withKey: true,
     env: { QODER_NO_RC: '1' },
-  },
-  // A KIRO_API_KEY is a key for the same Kiro account, so the list holds with it.
-  kiro: {
-    args: ['chat', '--list-models'],
-    parse: parseKiroModels,
-    timeoutMs: 45_000,
-    withKey: true,
   },
   'qoder-cn': {
     args: ['--list-models'],
