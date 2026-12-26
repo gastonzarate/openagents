@@ -3082,6 +3082,19 @@ async _runNodeCommand(n, cmd) {
     }
   }
 
+  /**
+   * openews T-977: after a reboot the pid file still names the old daemon, and
+   * early-boot PIDs get reused (26/12: PID 406 was another process), so the
+   * singleton guard refused to start for 12 h (2908 systemd restarts). Where
+   * /proc exists, a live PID only counts if its command line is a connector.
+   * Without /proc (macOS, Windows) keep the plain liveness answer.
+   */
+  static _looksLikeDaemon(pid, leer = (f) => fs.readFileSync(f, 'utf-8')) {
+    let cmd;
+    try { cmd = leer(`/proc/${pid}/cmdline`); } catch { return true; }
+    return /agent-connector|\bagn\b/.test(String(cmd).split('\0').join(' '));
+  }
+
   static _isAlive(pid) {
     try {
       process.kill(pid, 0);
@@ -3119,7 +3132,7 @@ async _runNodeCommand(n, cmd) {
     const self = process.pid;
     const pids = [];
     const consider = (pid) => {
-      if (pid && pid !== self && Daemon._isAlive(pid) && !pids.includes(pid)) {
+      if (pid && pid !== self && Daemon._isAlive(pid) && Daemon._looksLikeDaemon(pid) && !pids.includes(pid)) {
         pids.push(pid);
       }
     };
