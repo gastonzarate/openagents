@@ -51,6 +51,16 @@ function generateSessionTitle(message, maxWords = 6) {
 }
 
 /**
+ * A workspace file name as a local one: its last part, with only letters,
+ * digits and ._- left, because it also goes unquoted into shell commands. The
+ * end is kept when it is long, for the extension.
+ */
+function localFileName(name) {
+  const base = String(name || '').split(/[\\/]/).pop() || 'attachment';
+  return [...base.replace(/[^\p{L}\p{M}\p{N}._-]/gu, '_').replace(/^\.+/, '_')].slice(-60).join('');
+}
+
+/**
  * Format attachment metadata into text to append to an agent prompt.
  *
  * `tokenExpr` is the SHELL EXPRESSION the agent should use for the workspace
@@ -81,8 +91,10 @@ function formatAttachmentsForPrompt(
   const lines = ['\n[Attached files]'];
   for (const att of attachments) {
     const filename = att.filename || 'unknown';
-    const fileId = att.fileId || '';
-    const contentType = att.contentType || '';
+    // The web sends camelCase; tasks, server-posted files and agents' own
+    // replies carry the API's snake_case.
+    const fileId = att.fileId || att.file_id || '';
+    const contentType = att.contentType || att.content_type || '';
     if (toolMode === 'skills') {
       const base = endpoint ? String(endpoint).replace(/\/+$/, '') : '{WORKSPACE_API}';
       const url = att.url || `${base}/v1/files/${fileId}`;
@@ -90,7 +102,10 @@ function formatAttachmentsForPrompt(
       const tmpDir = isWindows ? '$env:TEMP' : '/tmp';
       // A web upload's filename is its workspace path (uploaded_files/<stamp>_<name>)
       // and curl -o does not create folders, so that download failed with exit 23.
-      const localName = filename.split(/[\\/]/).pop() || fileId || 'attachment';
+      const lastPart = filename.split(/[\\/]/).pop() || fileId;
+      const cleaned = localFileName(lastPart);
+      // Two names can become one when cleaned: the id then keeps them apart.
+      const localName = cleaned === lastPart ? cleaned : `${localFileName(fileId).slice(0, 12)}-${cleaned}`;
       if (contentType.startsWith('image/')) {
         lines.push(
           `- Image: ${filename} (file_id: ${fileId}) — ` +
@@ -258,8 +273,25 @@ function decodeConsoleOutput(buf, isWindows = process.platform === 'win32') {
  * Node's "Warning: Ignoring extra certs from `…`, load failed" (a
  * NODE_EXTRA_CA_CERTS left pointing at a removed file) was quoted the same
  * way; Node carries on without them (daily errors dashboard, 2026-11-30).
+ * CodeBuddy with a key set opens with "Note: Environment variable
+ * CODEBUDDY_API_KEY (…) set. If the key is invalid, unset it or … use /login
+ * instead." on every run; its "/login" made a relay's "Insufficient quota"
+ * read as "not signed in" (daily errors dashboard, 2026-12-15).
+ * Claude Code also says when it ignores a folder's own settings ("Ignoring 14
+ * permissions.allow entries from .claude/settings.local.json: this workspace
+ * has not been trusted…", "…entry from …: a session with no working directory
+ * is never trusted", "…entries and 1 hooks entry in …, the settings of a
+ * directory added to this session"); a probe whose real error matched no
+ * known kind quoted that as why Claude failed.
+ * Newer Codex, when its config leaves approvals to a person, opens `codex exec`
+ * with a notice of up to four lines ("WARNING: This thread is configured to ask
+ * a human for approval. …"), quoted as why a connection test timed out (daily
+ * errors dashboard, 2026-12-24).
+ * Test lines with their colour taken off (stripAnsi): with FORCE_COLOR set
+ * Claude Code prints that notice in red, "\x1b[0m\x1b[31mIgnoring 14 …", and
+ * the patterns anchored at the start of a line never matched it.
  */
-const BENIGN_CLI_OUTPUT = /claude\.ai connectors are disabled|doesn't recognize the model|\[claude-code:unrecognized_model\]|assumes a context window|auto-compact keeps this session|CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT|Model metadata for .* not found|Defaulting to fallback metadata|^\s*Reading (prompt|additional input) from stdin|^\s*\d{4}-\d{2}-\d{2}T[\d:.]+Z?\s+(TRACE|DEBUG|INFO|WARN)\s|^\s*\(node:\d+\) (\[\w+\] )?\w*Warning:|^\s*Warning: Ignoring extra certs from |^\s*\(Use `node --trace-(warnings|deprecation) \.\.\.`|^\s*Note: Git Bash not detected\b|^\s*Git Bash-only features \(|^\s*To enable Git Bash features, install Git for Windows|^\s*or set: CODEBUDDY_CODE_GIT_BASH_PATH=|^\s*Suppress this notice with: CODEBUDDY_SKIP_GIT_BASH_CHECK/i;
+const BENIGN_CLI_OUTPUT = /claude\.ai connectors are disabled|doesn't recognize the model|\[claude-code:unrecognized_model\]|assumes a context window|auto-compact keeps this session|CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT|Model metadata for .* not found|Defaulting to fallback metadata|^\s*Reading (prompt|additional input) from stdin|^\s*\d{4}-\d{2}-\d{2}T[\d:.]+Z?\s+(TRACE|DEBUG|INFO|WARN)\s|^\s*\(node:\d+\) (\[\w+\] )?\w*Warning:|^\s*Warning: Ignoring extra certs from |^\s*\(Use `node --trace-(warnings|deprecation) \.\.\.`|^\s*Note: Git Bash not detected\b|^\s*Git Bash-only features \(|^\s*To enable Git Bash features, install Git for Windows|^\s*or set: CODEBUDDY_CODE_GIT_BASH_PATH=|^\s*Suppress this notice with: CODEBUDDY_SKIP_GIT_BASH_CHECK|^\s*Note: Environment variable CODEBUDDY_API_KEY\b|^\s*Ignoring \d+ [\w.]+ entr(?:y|ies) (?:from|in|and) |^\s*WARNING: This thread is configured to ask a human for approval\b|^\s*- To (?:review requests yourself, run this turn|change the thread's saved reviewer, pass|disable approval prompts for this and future turns, pass) /i;
 
 /**
  * An account with nothing left to spend, in words that say only that.
@@ -280,9 +312,15 @@ const BENIGN_CLI_OUTPUT = /claude\.ai connectors are disabled|doesn't recognize 
  * Volcengine Ark's 403 "AccountOverdueError: The request failed because your
  * account has an overdue balance" did too, and looped through a busy channel
  * (2026-12-01).
+ * A token plan's "1-month quota has been exhausted" and Kiro's "credits used
+ * up" come behind a 429 and read as a rate limit (daily errors dashboard,
+ * 2026-12-15). Only a plan's or account's quota: a per-minute one is a throttle.
+ * Alibaba Cloud Model Studio (Qwen) answers an account in arrears with code
+ * "Arrearage" and "Access denied, please make sure your account is in good
+ * standing", and only the message reached the connection test (2026-12-16).
  * Match lower-cased text.
  */
-const CREDIT_EXHAUSTED = /insufficient[_ ]?(?:[a-z]+[_ ])?(?:balance|quota|credits?|funds)\b|not enough (?:quota|credits?|balance)|credits? (?:can.?t|cannot|doesn.?t|does not) cover (?:this|the) request|no credits? (?:left|remaining)|pre-?consume quota|credit balance is too low|payment required|out of (?:credits?|balance)\b|\bbalance (?:is |has been )?exhausted\b|account has an overdue balance|accountoverdue|余额不足|额度不足|预扣费额度失败|欠费|arrearage/;
+const CREDIT_EXHAUSTED = /insufficient[_ ]?(?:[a-z]+[_ ])?(?:balance|quota|credits?|funds)\b|not enough (?:quota|credits?|balance)|credits? (?:can.?t|cannot|doesn.?t|does not) cover (?:this|the) request|no credits? (?:left|remaining)|pre-?consume quota|credit balance is too low|payment required|out of (?:credits?|balance)\b|\bbalance (?:is |has been )?exhausted\b|(?:month|monthly|weekly|daily|plan|account)[ -]quota (?:has been |is )?exhausted\b|credits? (?:are |is )?used up\b|account has an overdue balance|accountoverdue|access denied, please make sure your account is in good standing|余额不足|额度不足|预扣费额度失败|欠费|arrearage/;
 
 /**
  * A provider turning away the device's network or region, not its
@@ -292,9 +330,40 @@ const CREDIT_EXHAUSTED = /insufficient[_ ]?(?:[a-z]+[_ ])?(?:balance|quota|credi
  * that sent users to replace a key nobody had looked at (daily errors
  * dashboard, 2026-11-24). Kept to wording about where the request came from:
  * "unsupported region us-west-9" in a cloud config is a setting, not a block.
+ *
+ * A 403 that comes back as a web page is the same thing. An API that rejects
+ * a key or a sign-in says so in JSON (chatgpt.com answers 401 {"detail":
+ * "Unauthorized"}); a page is a CDN, firewall or proxy in front of it turning
+ * the network away. Codex quotes such a page raw ("unexpected status 403
+ * Forbidden: <html>"), except Cloudflare's block page, which it words as
+ * "Access blocked by Cloudflare. This usually happens when connecting from a
+ * restricted region" (codex-cli 0.172). Cloudflare's country ban (error
+ * 1009) says the site "has banned the country or region your IP address is
+ * in". Each read as a rejected credential, and a Codex signed in with ChatGPT
+ * was told to run codex login, which cannot help (2026-12-07).
  * Match lower-cased text.
  */
-const REGION_BLOCKED = /request blocked before it reached|network this request came from isn.t allowed|unsupported_country|(?:country|region),? (?:or territory )?(?:is )?not supported|not available in your (?:country|region)/;
+const REGION_BLOCKED = /request blocked before it reached|network this request came from isn.t allowed|unsupported_country|(?:country|region),? (?:or territory )?(?:is )?not supported|not available in your (?:country|region)|access blocked by cloudflare|connecting from a restricted region|banned the country or region|used cloudflare to restrict access|\b403\b[^\n<]{0,40}<(?:!doctype html|html)\b/;
+
+/**
+ * Each web page quoted in CLI output, cut down to its title:
+ * `<html><title>Just a moment...</title>…</html>`. Codex quotes the page an
+ * endpoint answered with in full, one line per line of markup, so the line
+ * that said why ("unexpected status 403 Forbidden: <html>") stopped where the
+ * page began, and the lines after it were markup. The `<html>` marker stays,
+ * so the text still reads as a page (REGION_BLOCKED). A page whose end is
+ * missing is cut at the end of its line.
+ */
+function summarizeHtmlPages(text) {
+  return String(text || '').replace(/<(?:!doctype html|html)\b(?:[\s\S]*?<\/html>|[^\n]*)/gi, (page) => {
+    const m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(page);
+    const title = m
+      ? m[1].replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#0?39;|&#x27;/gi, "'")
+        .replace(/[<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 120)
+      : '';
+    return title ? `<html><title>${title}</title>…</html>` : '<html>…</html>';
+  });
+}
 
 /**
  * What a failed socket says went wrong. Node 20+ tries every address a host
@@ -324,9 +393,9 @@ function stripAnsi(text) {
   return String(text || '').replace(ANSI_RE, '');
 }
 
-/** CLI output with the known-harmless lines taken out. */
+/** CLI output without colour, and with the known-harmless lines taken out. */
 function stripCliNoise(text) {
-  return String(text || '').split(/\r?\n/).filter((l) => !BENIGN_CLI_OUTPUT.test(l)).join('\n');
+  return stripAnsi(text).split(/\r?\n/).filter((l) => !BENIGN_CLI_OUTPUT.test(l)).join('\n');
 }
 
 /**
@@ -349,11 +418,13 @@ module.exports = {
   BENIGN_CLI_OUTPUT,
   CREDIT_EXHAUSTED,
   REGION_BLOCKED,
+  summarizeHtmlPages,
   stripCliNoise,
   stripAnsi,
   decodeConsoleOutput,
   generateSessionTitle,
   formatAttachmentsForPrompt,
+  localFileName,
   redactSecrets,
   maskSecretValues,
   secretValues,

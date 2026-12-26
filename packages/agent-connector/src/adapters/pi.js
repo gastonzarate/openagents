@@ -39,7 +39,7 @@ const { execFileSync, execSync } = require('child_process');
 // spawn() here is the WSL bridge from ../wsl: same signature as
 // child_process.spawn, and a straight pass-through unless the resolved CLI
 // lives on the other side of the Windows/WSL boundary.
-const { spawn } = require('../wsl');
+const { spawn, isWslBinary } = require('../wsl');
 
 const BaseAdapter = require('./base');
 const { formatAttachmentsForPrompt, SESSION_DEFAULT_RE, generateSessionTitle } = require('./utils');
@@ -788,6 +788,14 @@ class PiAdapter extends BaseAdapter {
     if (!pp) return;
     if (pp.idleTimer) clearTimeout(pp.idleTimer);
     pp.idleTimer = setTimeout(() => {
+      if (this._persistentProcs[channel] !== pp) return;
+      // The timer is reset when a message arrives and when a reply is posted,
+      // so a reply that runs longer than the timeout reaches it mid-turn.
+      // A process with a turn in flight is not idle: wait another round.
+      if (pp.turnInFlight) {
+        this._resetIdleTimer(channel);
+        return;
+      }
       this._log(`Pi process idle for ${IDLE_TIMEOUT_MS / 60000}min, releasing ${channel}`);
       this._killPersistentProc(channel, 'idle timeout');
     }, IDLE_TIMEOUT_MS);
@@ -1364,7 +1372,11 @@ class PiAdapter extends BaseAdapter {
       await this._killPersistentProc(channel, 'configuration changed');
     }
 
-    const piBin = this._piBin || this._findPiBinary();
+    // Looked up again once the remembered one is gone: Pi moved or reinstalled
+    // while the daemon ran left every message failing on the old path.
+    // One inside WSL has no host path to check; the spawn bridge starts it.
+    const known = this._piBin && (isWslBinary(this._piBin) || fs.existsSync(this._piBin)) ? this._piBin : null;
+    const piBin = known || this._findPiBinary();
     if (!piBin) {
       const message = 'Pi CLI not found — install it with: openagents install pi';
       this._reportStatus(REASON.RUNTIME_MISSING, message);

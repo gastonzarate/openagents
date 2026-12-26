@@ -52,7 +52,7 @@ function fakeAdapter(overrides = {}) {
     _log() {},
     _saveSessions() {},
     _autoTitleChannel: async () => {},
-    _buildSystemContext: () => 'SYSTEM',
+    _buildSystemContext: () => 'SYSTEM', _buildWorkspaceReference: () => 'SYSTEM',
     sendStatus: async () => {},
     sendResponse: async (channel, content) => { sent.push({ kind: 'response', channel, content }); },
     sendError: async (channel, content) => { sent.push({ kind: 'error', channel, content }); },
@@ -297,6 +297,11 @@ describe('Codex Direct API mode — a reply with no text says why', () => {
 
   it('says when the body was empty', async () => {
     respond = (req, res) => { res.writeHead(200); res.end(); };
+    await assert.rejects(call(), /returned an empty response/);
+  });
+
+  it('reads a body of keep-alive comments as empty', async () => {
+    respond = (req, res) => { res.writeHead(200); res.end(': keepalive\n\n: keepalive\n\n'); };
     await assert.rejects(call(), /returned an empty response/);
   });
 

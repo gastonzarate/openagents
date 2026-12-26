@@ -10,7 +10,7 @@ import logging
 import re
 import os
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,7 +25,7 @@ from app.services.routine_backoff import ROUTINE_STUCK_MS
 # load before any request can write permission rows.
 import app.services.permission_cache  # noqa: E402,F401
 from app.routers import public_profiles
-from app.routers import imported_sessions, live_previews, personal_settings, hub, mcp, oauth, public_shares, web_projects, reactions, agent_services, account, agent_profile, app_version, approvals, auth, briefs, browser, cloud_agents, devices, hosted_agents, events, feedback, fetch, files, grants, groups, integrations, invites, issues, knowledge, model_access, network, nodes, notifications, onboarding, read_state, registry, routines, search, shares, sharing, tasks, thread_access, timers, todos, watches, workflows, workspaces
+from app.routers import external_agents, imported_sessions, live_previews, personal_settings, hub, mcp, oauth, public_shares, web_projects, reactions, agent_services, account, agent_profile, app_version, approvals, auth, briefs, browser, cloud_agents, devices, hosted_agents, events, feedback, fetch, files, grants, groups, integrations, invites, issues, knowledge, model_access, network, nodes, notifications, onboarding, read_state, registry, routines, search, shares, sharing, tasks, thread_access, timers, todos, usage, voice, watches, workflows, workspaces
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -200,6 +200,17 @@ async def _fire_due_in_thread():
                 },
                 metadata={"target_agents": [agent_name]},
             )
+            # The reply continues the request the timer was set under, so the
+            # person who asked sees the thread finish.
+            try:
+                from app.services.thread_activity import timer_requester
+                set_at = timer.created_at or (timer.fires_at - timedelta(seconds=timer.delay_seconds or 0))
+                requester = timer_requester(db, str(workspace.id), timer.channel_name, timer.created_by,
+                                            int(set_at.timestamp() * 1000))
+                if requester:
+                    event.metadata["requester_email"] = requester
+            except Exception:
+                logger.exception("Timer requester lookup failed for %s", timer.id)
             ctx = PipelineContext(
                 network_id=str(workspace.id),
                 agent_address=timer.created_by,
@@ -742,6 +753,7 @@ app.include_router(auth.router)
 app.include_router(browser.router)
 app.include_router(cloud_agents.router)
 app.include_router(hosted_agents.router)
+app.include_router(external_agents.router)
 app.include_router(devices.router)
 app.include_router(events.router)
 app.include_router(feedback.router)
@@ -772,6 +784,8 @@ app.include_router(todos.router)
 app.include_router(workflows.router)
 app.include_router(timers.router)
 app.include_router(watches.router)
+app.include_router(voice.router)
+app.include_router(usage.router)
 app.include_router(workspaces.router)
 
 
