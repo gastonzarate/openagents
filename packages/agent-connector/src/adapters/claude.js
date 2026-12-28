@@ -92,6 +92,8 @@ class ClaudeAdapter extends BaseAdapter {
       allowedTools: lista(p.allowedTools, 'allowedTools'),
       disallowedTools: lista(p.disallowedTools, 'disallowedTools'),
       sesionNueva: p.sesionNueva === true,
+      // Directorios extra (--add-dir) para un perfil con archivos: el repo del reparador y el armador.
+      dirs: lista(p.dirs, 'dirs').map((d) => path.resolve(dir, d)),
       env: p.env && typeof p.env === 'object' ? p.env : {},
     };
   }
@@ -891,6 +893,7 @@ class ClaudeAdapter extends BaseAdapter {
       // sin --dangerously-skip-permissions, cualquier otra llamada se rechaza.
       // Las del workspace las recorta el propio servidor con --disable-<módulo>.
       cmd.push('--tools', perfil.tools.join(','));
+      for (const d of perfil.dirs || []) cmd.push('--add-dir', d);
       cmd.push('--allowedTools', 'mcp__openagents-workspace', ...perfil.tools, ...perfil.allowedTools);
       cmd.push('--strict-mcp-config');
     } else if (this._mode === 'plan') {
