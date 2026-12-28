@@ -1030,6 +1030,19 @@ class CodexAdapter extends BaseAdapter {
     return { command: process.execPath, args, env: { OA_WORKSPACE_TOKEN: this.token } };
   }
 
+  /**
+   * Los MCP del config.toml del dueño (~/.codex) que el perfil no declara. `-p` suma el perfil al
+   * config del dueño, así que sin apagarlos cada agente cargaba sus MCP (Notion, Atlassian, OpenDB
+   * con la sesión de Gastón…): rompía la lista cerrada y fallaba con AuthRequired (T-764). Pura.
+   */
+  static _mcpAjenos(configToml, propios) {
+    const nombres = new Set();
+    for (const m of String(configToml || '').matchAll(/^\s*\[mcp_servers\.("(?:[^"\\]|\\.)*"|[A-Za-z0-9_-]+)\]\s*$/gm)) {
+      nombres.add(m[1].startsWith('"') ? JSON.parse(m[1]) : m[1]);
+    }
+    return [...nombres].filter((n) => !propios.includes(n)).sort();
+  }
+
   /** Escribe el perfil temporal de Codex; devuelve { nombre, file }. */
   _escribirPerfilCodex(perfil, channelName) {
     const env = this.agentEnv || process.env;
@@ -1040,7 +1053,12 @@ class CodexAdapter extends BaseAdapter {
     const nombre = `oa-${(this.agentName || 'agente').replace(/[^a-zA-Z0-9_-]/g, '')}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const file = path.join(home, `${nombre}.config.toml`);
     fs.writeFileSync(file, toml, { mode: 0o600 });
-    return { nombre, file, workspaceMcp: !!workspace };
+    let ajenos = [];
+    try {
+      const propios = [...(workspace ? ['openagents-workspace'] : []), ...Object.keys(perfil.mcpServers || {})];
+      ajenos = CodexAdapter._mcpAjenos(fs.readFileSync(path.join(home, 'config.toml'), 'utf-8'), propios);
+    } catch {}
+    return { nombre, file, workspaceMcp: !!workspace, ajenos };
   }
 
   /** The workspace picker can change the model while this adapter is running. */
@@ -1146,6 +1164,7 @@ class CodexAdapter extends BaseAdapter {
       } else if (perfilCodex) {
         // Perfil cerrado: sandbox, MCP y modelo los pone el perfil temporal (ver _tomlPerfil).
         cmd.push('--json', '-p', perfilCodex.nombre, '-s', 'read-only', '--skip-git-repo-check');
+        for (const n of perfilCodex.ajenos || []) cmd.push('-c', `mcp_servers.${JSON.stringify(n)}.enabled=false`);
       } else {
         cmd.push('--json', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check');
       }
