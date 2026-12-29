@@ -2024,6 +2024,15 @@ export const messages = {
     createOpening: 'Workspace created. Opening it…',
     createOpen: 'Open workspace',
     noActivity: 'No activity yet',
+    /** A workspace nothing has been written in, where the last-used time would be. */
+    noMessages: 'No messages yet',
+    searchPlaceholder: 'Search workspaces',
+    noMatch: 'No workspace matches “{query}”.',
+    /** Headings of the desktop list, by when a workspace was last used. */
+    groupToday: 'Today',
+    groupWeek: 'Earlier this week',
+    groupMonth: 'Earlier this month',
+    groupOlder: 'Older',
     startHere: '✨ Start here',
     backToHome: 'Back to OpenAgents home',
   },
@@ -2800,8 +2809,8 @@ export const messages = {
 
 
   monitor: {
-    title: 'Monitor',
-    open: 'Monitor view',
+    title: 'Command center',
+    open: 'Command center',
     exit: 'Thread list',
     exitHint: 'Back to the thread list',
     showing: '{shown} of {total} threads',
@@ -3398,10 +3407,6 @@ export const messages = {
     stopFailed: 'Stop failed, retry',
     unconfirmed: 'Stop not confirmed, retry',
     unconfirmedHint: 'The agent has not confirmed it stopped and may still be running.',
-    refresh: 'Refresh status',
-    refreshedAt: 'Refreshed {time}',
-    refreshFailed: 'Refresh failed, retry',
-    refreshHint: 'Fetch the latest messages and agent status for this thread. Nothing is sent and no new task starts.',
   },
   delivery: {
     waiting: 'Waiting',

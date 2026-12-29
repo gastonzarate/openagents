@@ -1997,6 +1997,13 @@ export const messages: Messages = {
     createOpening: '工作区已创建，正在打开…',
     createOpen: '打开工作区',
     noActivity: '暂无动态',
+    noMessages: '还没有消息',
+    searchPlaceholder: '搜索工作区',
+    noMatch: '没有与“{query}”匹配的工作区。',
+    groupToday: '今天',
+    groupWeek: '本周早些时候',
+    groupMonth: '本月早些时候',
+    groupOlder: '更早',
     startHere: '✨ 从这里开始',
     backToHome: '返回 OpenAgents 首页',
   },
@@ -2768,8 +2775,8 @@ export const messages: Messages = {
 
 
   monitor: {
-    title: '监控',
-    open: '监控视图',
+    title: '指挥中心',
+    open: '指挥中心',
     exit: '会话列表',
     exitHint: '返回会话列表',
     showing: '{total} 个会话中的 {shown} 个',
@@ -3354,10 +3361,6 @@ export const messages: Messages = {
     stopFailed: '停止失败，重试',
     unconfirmed: '未确认停止，重试',
     unconfirmedHint: '智能体还没有确认已停止，可能仍在运行。',
-    refresh: '刷新状态',
-    refreshedAt: '{time}已刷新',
-    refreshFailed: '刷新失败，重试',
-    refreshHint: '重新获取本会话的最新消息和智能体状态。不会发送消息，也不会开始新任务。',
   },
   delivery: {
     waiting: '等待接收',
