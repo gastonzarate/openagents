@@ -1043,6 +1043,11 @@ class CodexAdapter extends BaseAdapter {
     return [...nombres].filter((n) => !propios.includes(n)).sort();
   }
 
+  /** Nombres de MCP ajenos que `-c` puede apagar: solo [A-Za-z0-9_-] (un nombre con punto no se puede direccionar). Pura. */
+  static _clavesMcpApagar(ajenos) {
+    return (ajenos || []).filter((n) => /^[A-Za-z0-9_-]+$/.test(n));
+  }
+
   /** Escribe el perfil temporal de Codex; devuelve { nombre, file }. */
   _escribirPerfilCodex(perfil, channelName) {
     const env = this.agentEnv || process.env;
@@ -1164,7 +1169,9 @@ class CodexAdapter extends BaseAdapter {
       } else if (perfilCodex) {
         // Perfil cerrado: sandbox, MCP y modelo los pone el perfil temporal (ver _tomlPerfil).
         cmd.push('--json', '-p', perfilCodex.nombre, '-s', 'read-only', '--skip-git-repo-check');
-        for (const n of perfilCodex.ajenos || []) cmd.push('-c', `mcp_servers.${JSON.stringify(n)}.enabled=false`);
+        // Clave sin comillas: `codex -c` parte la ruta por puntos y deja las comillas en el nombre,
+        // así que mcp_servers."notion".enabled creaba otro server sin url → «invalid transport» (T-764).
+        for (const n of CodexAdapter._clavesMcpApagar(perfilCodex.ajenos)) cmd.push('-c', `mcp_servers.${n}.enabled=false`);
       } else {
         cmd.push('--json', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check');
       }
