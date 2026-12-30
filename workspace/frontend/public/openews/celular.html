@@ -4,7 +4,28 @@
 <style>body{margin:0;padding:16px;background:#e5e5e5;font:13px system-ui;display:flex;gap:16px;align-items:flex-start}
 figure{margin:0}figcaption{margin-bottom:6px;color:#444}iframe{border:0;background:#fff;border-radius:12px;box-shadow:0 1px 4px #0003}</style></head>
 <body>
-<figure><figcaption>360 × 640</figcaption><iframe src="/4f48f248?view=estructura" width="360" height="640"></iframe></figure>
-<figure><figcaption>390 × 844</figcaption><iframe src="/4f48f248?view=estructura" width="390" height="844"></iframe></figure>
-<figure><figcaption>430 × 932</figcaption><iframe src="/4f48f248?view=estructura" width="430" height="932"></iframe></figure>
+<figure><figcaption>360 × 640</figcaption><iframe data-src="/4f48f248?view=estructura" width="360" height="640"></iframe></figure>
+<figure><figcaption>390 × 844</figcaption><iframe data-src="/4f48f248?view=estructura" width="390" height="844"></iframe></figure>
+<figure><figcaption>430 × 932</figcaption><iframe data-src="/4f48f248?view=estructura" width="430" height="932"></iframe></figure>
+<script>
+// El panel usa el diseño de celular solo en un teléfono (por el user agent, hooks/use-mobile-device.ts).
+// Cada marco es del mismo origen: antes de que la app arranque se le da un user agent de iPhone.
+const UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+for (const f of document.querySelectorAll('iframe[data-src]')) {
+  let hecho = null;
+  const marcar = () => {
+    try {
+      const w = f.contentWindow;
+      if (w && w.location.href !== 'about:blank' && w.document !== hecho) {
+        Object.defineProperty(w.navigator, 'userAgent', { get: () => UA });
+        Object.defineProperty(w.navigator, 'maxTouchPoints', { get: () => 5 });
+        hecho = w.document;
+      }
+    } catch {}
+  };
+  const t = setInterval(marcar, 1);
+  f.addEventListener('load', () => { marcar(); setTimeout(() => clearInterval(t), 20000); });
+  f.src = f.dataset.src;
+}
+</script>
 </body></html>
