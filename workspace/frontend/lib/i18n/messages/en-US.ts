@@ -480,6 +480,7 @@ export const messages = {
     tasks: 'Tasks',
     workflows: 'Workflows',
     agentMap: 'Agent map',
+    estructura: 'Estructura',
     routines: 'Routines',
     inbox: 'Inbox',
     connect: 'Connect Agent',

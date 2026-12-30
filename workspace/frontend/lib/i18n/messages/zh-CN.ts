@@ -472,6 +472,7 @@ export const messages: Messages = {
     tasks: '任务',
     workflows: '工作流',
     agentMap: '智能体地图',
+    estructura: 'Estructura',
     routines: '定时任务',
     inbox: '收件箱',
     connect: '连接智能体',

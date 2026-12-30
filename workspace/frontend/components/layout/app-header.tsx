@@ -127,6 +127,7 @@ export const VIEW_TITLE_KEYS: Record<ViewMode, MessageKey> = {
   skills: "views.skills",
   agents: "collab.directoryTitle", // v1.1 M2: agent directory
   map: "views.agentMap",
+  estructura: "views.estructura", // Openews T-1088
 }
 
 /** A detail view's title in the app header (dashboard-01's site header). */
