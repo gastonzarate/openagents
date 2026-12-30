@@ -8,6 +8,7 @@
  */
 
 import * as React from 'react';
+import { ChevronRight, CircleCheck, CircleDashed, CircleMinus, CircleX, User, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 export const ESTRUCTURA_API = '/openews-estructura/api/estructura';
@@ -15,7 +16,7 @@ export const ESTRUCTURA_API = '/openews-estructura/api/estructura';
 type Estado = 'en_curso' | 'bien' | 'error' | 'sin_datos' | null;
 interface Agente {
   rol: string; runtime: string | null; modelo: string | null; rutinaCadaMinutos: number | null;
-  vueltasHoy: number | null; ultima: { inicio: string | null; fin: string | null; tarea: string | null } | null;
+  vueltasHoy: number | null; ultima: { inicio: string | null; fin: string | null; tarea: string | null; motivo?: string | null } | null;
   estado: Estado; error: string | null; prompt: string; enCanal: boolean;
 }
 interface Parte {
@@ -24,17 +25,38 @@ interface Parte {
 }
 interface Datos { generado: string; desde: string; partes: Parte[]; sinParte: string[] }
 
-const COLOR: Record<string, string> = {
-  en_curso: 'bg-blue-500', bien: 'bg-emerald-500', error: 'bg-red-500', sin_datos: 'bg-muted-foreground/40',
-};
-const TEXTO: Record<string, string> = { en_curso: 'trabajando', bien: 'al día', error: 'falló la última vuelta', sin_datos: 'sin datos' };
+// Each state has its own word and icon shape, so it reads without relying on color.
+const ESTADO = {
+  error: { texto: 'Falló', Icono: CircleX, color: 'text-red-600 dark:text-red-400' },
+  bien: { texto: 'Al día', Icono: CircleCheck, color: 'text-emerald-700 dark:text-emerald-400' },
+  en_curso: { texto: 'Trabajando', Icono: CircleDashed, color: 'text-blue-600 dark:text-blue-400' },
+  sin_datos: { texto: 'Sin datos', Icono: CircleMinus, color: 'text-muted-foreground' },
+} as const;
+const TEXTO_PANEL: Record<string, string> = { en_curso: 'Trabajando', bien: 'Al día', error: 'Falló la última vuelta', sin_datos: 'Sin datos' };
 
+const ZONA = 'America/Argentina/Buenos_Aires';
 const hora = (iso: string | null | undefined) =>
-  iso ? new Date(iso).toLocaleString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
+  iso ? new Date(iso).toLocaleString('es-AR', { timeZone: ZONA, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : '—';
+const soloHora = (iso: string) => new Date(iso).toLocaleTimeString('es-AR', { timeZone: ZONA, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const vueltas = (n: number) => `${n} ${n === 1 ? 'vuelta' : 'vueltas'} hoy`;
 
-function Punto({ estado, persona }: { estado: Estado; persona?: boolean }) {
-  if (persona) return <span className="inline-block size-2.5 shrink-0 bg-foreground" aria-label="lo hace Gastón" />;
-  return <span className={cn('inline-block size-2.5 shrink-0 rounded-full', COLOR[estado || 'sin_datos'])} aria-label={TEXTO[estado || 'sin_datos']} />;
+function EstadoMarca({ estado, className }: { estado: Estado; className?: string }) {
+  const e = ESTADO[estado || 'sin_datos'];
+  return (
+    <span className={cn('inline-flex items-center gap-1 text-xs font-medium', e.color, className)}>
+      <e.Icono className="size-3.5 shrink-0" aria-hidden />
+      {e.texto}
+    </span>
+  );
+}
+
+function Persona({ nombre }: { nombre: string }) {
+  return (
+    <span className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground">
+      <User className="size-3.5 shrink-0" aria-hidden />
+      {nombre}
+    </span>
+  );
 }
 
 export function EstructuraView() {
@@ -71,10 +93,16 @@ export function EstructuraView() {
         <div className="mb-5 flex flex-wrap items-baseline justify-between gap-2">
           <div>
             <h1 className="text-lg font-semibold">Estructura de la redacción</h1>
-            <p className="text-sm text-muted-foreground">Cómo sale una noticia, de los buscadores a la publicación. Solo lectura.</p>
+            <p className="text-sm text-muted-foreground">Cómo sale una noticia, de los buscadores a la publicación. Abrí una etapa para ver sus agentes. No se puede editar.</p>
           </div>
-          <p className="text-xs text-muted-foreground">
-            {falla ? <span className="text-red-600">No se pudieron leer los datos ({falla})</span> : datos ? `Vueltas desde 00:00 ART · actualizado ${hora(datos.generado)}` : 'Cargando…'}
+          <p className="text-xs text-muted-foreground tabular-nums">
+            {falla ? <span className="text-red-600 dark:text-red-400">No se pudieron leer los datos ({falla})</span> : datos ? (
+              <>
+                <span className="max-sm:block">Desde 00:00 ART</span>
+                <span className="sm:before:mx-1.5 sm:before:content-['·']" />
+                <span className="max-sm:block">Actualizado {soloHora(datos.generado)}</span>
+              </>
+            ) : 'Cargando…'}
           </p>
         </div>
 
@@ -109,14 +137,15 @@ function TarjetaParte({ parte, paso, onClick }: { parte: Parte; paso?: number; o
     <li>
       <button type="button" onClick={onClick} className="flex h-full w-full flex-col gap-2 rounded-lg border bg-card p-3 text-left transition-colors hover:bg-accent">
         <div className="flex items-center gap-2">
-          {paso && <span className="flex size-5 items-center justify-center rounded-full bg-muted text-[11px] font-medium">{paso}</span>}
-          <span className="font-medium">{parte.nombre}</span>
-          <span className="ml-auto"><Punto estado={parte.estado} persona={!!parte.persona} /></span>
+          {paso && <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-muted text-[11px] font-medium tabular-nums">{paso}</span>}
+          <span className="min-w-0 font-medium">{parte.nombre}</span>
+          <ChevronRight className="ml-auto size-4 shrink-0 text-muted-foreground" aria-hidden />
         </div>
+        {parte.persona ? <Persona nombre={parte.persona} /> : <EstadoMarca estado={parte.estado} />}
         <p className="text-xs text-muted-foreground">{parte.objetivo}</p>
-        <div className="mt-auto flex flex-wrap gap-x-3 gap-y-1 text-xs">
-          <span>{parte.persona ? parte.persona : `${parte.agentes.length} agente${parte.agentes.length === 1 ? '' : 's'}`}</span>
-          {parte.vueltasHoy !== null && <span>{parte.vueltasHoy} vueltas hoy</span>}
+        <div className="mt-auto flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums">
+          {!parte.persona && <span>{`${parte.agentes.length} agente${parte.agentes.length === 1 ? '' : 's'}`}</span>}
+          {parte.vueltasHoy !== null && <span>{vueltas(parte.vueltasHoy)}</span>}
         </div>
         <p className="text-xs"><span className="text-muted-foreground">Sale:</span> {parte.sale}</p>
       </button>
@@ -127,10 +156,14 @@ function TarjetaParte({ parte, paso, onClick }: { parte: Parte; paso?: number; o
 function TarjetaAgente({ a, activo, onClick }: { a: Agente; activo: boolean; onClick: () => void }) {
   return (
     <button type="button" onClick={onClick} className={cn('flex w-56 flex-col gap-1 rounded-lg border bg-card p-3 text-left hover:bg-accent', activo && 'ring-2 ring-primary')}>
-      <div className="flex items-center gap-2"><Punto estado={a.estado} /><span className="font-medium">{a.rol}</span></div>
+      <div className="flex items-center gap-2">
+        <span className="min-w-0 truncate font-medium">{a.rol}</span>
+        <ChevronRight className="ml-auto size-4 shrink-0 text-muted-foreground" aria-hidden />
+      </div>
+      <EstadoMarca estado={a.estado} />
       <span className="text-xs text-muted-foreground">{a.runtime || '—'} · {a.modelo || '—'}</span>
-      <span className="text-xs">{a.vueltasHoy === null ? 'sin vueltas registradas' : `${a.vueltasHoy} vueltas hoy`}</span>
-      <span className="text-xs text-muted-foreground">Última: {hora(a.ultima?.inicio)} · {TEXTO[a.estado || 'sin_datos']}</span>
+      <span className="text-xs tabular-nums">{a.vueltasHoy === null ? 'Sin vueltas registradas' : vueltas(a.vueltasHoy)}</span>
+      <span className="text-xs text-muted-foreground tabular-nums">Última: {hora(a.ultima?.inicio)}</span>
     </button>
   );
 }
@@ -159,28 +192,48 @@ function SeccionAbierta({ parte, rol, onAgente, onVolver }: { parte: Parte; rol:
 
 function PanelAgente({ agente: a, onCerrar }: { agente: Agente; onCerrar: () => void }) {
   const filas: [string, string][] = [
-    ['Estado', TEXTO[a.estado || 'sin_datos']],
     ['Runtime', a.runtime || '—'],
     ['Modelo', a.modelo || '—'],
     ['Rutina', a.rutinaCadaMinutos ? `cada ${a.rutinaCadaMinutos} min` : 'despierta por mensajes'],
     ['Vueltas hoy', a.vueltasHoy === null ? '—' : String(a.vueltasHoy)],
     ['Última vuelta', `${hora(a.ultima?.inicio)}${a.ultima?.fin ? ` → ${hora(a.ultima.fin)}` : ' (en curso)'}`],
     ['Tarea', a.ultima?.tarea || '—'],
+  ];
+  const tecnicos: [string, string][] = [
     ['Prompt', a.prompt],
     ['Config', `config/v2/agentes.json → rol «${a.rol}»`],
   ];
+  const e = ESTADO[a.estado || 'sin_datos'];
   return (
-    <aside className="w-full max-w-sm shrink-0 overflow-auto border-l bg-card p-5 max-md:fixed max-md:inset-0 max-md:z-50 max-md:max-w-none">
-      <div className="mb-4 flex items-center gap-2">
-        <Punto estado={a.estado} />
-        <h3 className="font-semibold">{a.rol}</h3>
-        <button type="button" onClick={onCerrar} className="ml-auto text-sm text-muted-foreground hover:text-foreground" aria-label="Cerrar">✕</button>
-      </div>
-      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-2 text-sm">
+    <aside className="relative w-full max-w-sm shrink-0 overflow-auto border-l bg-card p-5 max-md:fixed max-md:inset-0 max-md:z-50 max-md:max-w-none">
+      <button type="button" onClick={onCerrar} aria-label="Cerrar" className="absolute right-2 top-2 flex size-11 items-center justify-center rounded-md border bg-background text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        <X className="size-4" aria-hidden />
+      </button>
+      <h3 className="mb-4 min-h-6 pr-10 font-semibold leading-6">{a.rol}</h3>
+      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm leading-5">
+        <dt className="text-muted-foreground">Estado</dt>
+        <dd className={cn('flex items-start gap-1.5 font-medium', e.color)}>
+          <e.Icono className="mt-0.5 size-4 shrink-0" aria-hidden />
+          {TEXTO_PANEL[a.estado || 'sin_datos']}
+        </dd>
+        {a.estado === 'error' && (
+          <>
+            <dt className="text-muted-foreground">Qué pasó</dt>
+            <dd className="break-words">{a.ultima?.motivo ? a.ultima.motivo.slice(0, 240) : 'Sin detalle registrado'}</dd>
+          </>
+        )}
         {filas.map(([k, v]) => (
-          <React.Fragment key={k}><dt className="text-muted-foreground">{k}</dt><dd className="break-words font-mono text-xs leading-5">{v}</dd></React.Fragment>
+          <React.Fragment key={k}><dt className="text-muted-foreground">{k}</dt><dd className="break-words tabular-nums">{v}</dd></React.Fragment>
         ))}
       </dl>
+      <div className="mt-5 border-t pt-4">
+        <h4 className="mb-2 text-xs font-medium text-muted-foreground">Detalles técnicos</h4>
+        <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 font-mono text-xs leading-[18px]">
+          {tecnicos.map(([k, v]) => (
+            <React.Fragment key={k}><dt className="text-muted-foreground">{k}</dt><dd className="break-words">{v}</dd></React.Fragment>
+          ))}
+        </dl>
+      </div>
       {a.error && <p className="mt-4 text-xs text-amber-600">Sin datos de vueltas: {a.error}</p>}
     </aside>
   );
