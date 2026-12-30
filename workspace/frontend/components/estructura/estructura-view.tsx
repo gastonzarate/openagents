@@ -24,7 +24,7 @@ interface Parte {
   id: string; nombre: string; objetivo: string; sale: string; canal?: string; persona?: string; fueraDeLinea?: boolean;
   agentes: Agente[]; vueltasHoy: number | null; estado: Estado;
   motivo?: { rol: string; inicio: string | null; texto: string } | null;
-  publicadosHoy?: { hoy: number; ultimo: string | null } | null;
+  publicadosHoy?: { hoy: number; ultimo: string | null; porRed?: { red: string; nombre: string; hoy: number; ultimo: string | null }[] } | null;
   esperan?: { rol: string; n: number; texto: string }[];
 }
 
@@ -163,6 +163,8 @@ function TarjetaParte({ parte, paso, onClick }: { parte: Parte; paso?: number; o
         )}
         {(() => { const n = (parte.esperan || []).reduce((t, x) => t + x.n, 0); return parte.esperan?.length ? <p className={cn('text-xs tabular-nums', n ? 'font-medium' : 'text-muted-foreground')}>{n} {n === 1 ? 'espera' : 'esperan'}</p> : null; })()}
         {parte.publicadosHoy && <p className="text-xs tabular-nums">{parte.publicadosHoy.hoy} reels publicados hoy · último {hora(parte.publicadosHoy.ultimo)}</p>}
+        {/* T-1127: por red, con data.reels.redes */}
+        {parte.publicadosHoy?.porRed?.length ? <p className="text-xs tabular-nums text-muted-foreground">{parte.publicadosHoy.porRed.map((r) => `${r.nombre} ${r.hoy}`).join(' · ')}</p> : null}
         <div className="mt-auto flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums">
           {!parte.persona && <span>{`${parte.agentes.length} agente${parte.agentes.length === 1 ? '' : 's'}`}</span>}
           {parte.vueltasHoy !== null && <span>{vueltas(parte.vueltasHoy)}</span>}
