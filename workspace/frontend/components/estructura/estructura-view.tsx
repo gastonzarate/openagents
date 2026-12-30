@@ -152,8 +152,8 @@ export function EstructuraView() {
 /** D-43: what waits is the actionable number: orange pill when something waits, quiet text at 0. */
 function Esperan({ n }: { n: number }) {
   return n ? (
-    <span className="inline-flex shrink-0 items-center rounded-full bg-orange-100 px-2 py-0.5 text-xs font-semibold tabular-nums text-orange-800 dark:bg-orange-500/15 dark:text-orange-300">{n} {n === 1 ? 'espera' : 'esperan'}</span>
-  ) : <span className="shrink-0 text-xs tabular-nums text-muted-foreground">0 esperan</span>;
+    <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-orange-100 px-2 py-0.5 text-xs font-semibold tabular-nums text-orange-800 dark:bg-orange-500/15 dark:text-orange-300">{n} {n === 1 ? 'espera' : 'esperan'}</span>
+  ) : <span className="shrink-0 whitespace-nowrap text-xs tabular-nums text-muted-foreground">0 esperan</span>;
 }
 
 /**
@@ -169,15 +169,17 @@ function TarjetaParte({ parte, paso, ahora, sigue = 'no', onClick }: { parte: Pa
         <div className="flex items-center gap-2">
           {paso && <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-muted text-[11px] font-medium tabular-nums">{paso}</span>}
           <span className="min-w-0 font-medium">{parte.nombre}</span>
-          {esperan !== null && <span className="ml-auto"><Esperan n={esperan} /></span>}
-          <ChevronRight className={cn('size-4 shrink-0 text-muted-foreground', esperan === null && 'ml-auto')} aria-hidden />
+          <ChevronRight className="ml-auto size-4 shrink-0 text-muted-foreground" aria-hidden />
         </div>
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
         {parte.persona ? <Persona nombre={parte.persona} /> : fallaVieja ? (
           <span className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground">
             <CircleMinus className="size-3.5 shrink-0" aria-hidden />
             Sin actividad hoy · última {dia(parte.motivo!.inicio!)}
           </span>
         ) : <EstadoMarca estado={parte.estado} />}
+          {esperan !== null && <Esperan n={esperan} />}
+        </div>
         <p className="text-xs text-muted-foreground">{parte.objetivo}</p>
         {parte.estado === 'error' && parte.motivo && (
           <p className="line-clamp-2 text-xs text-muted-foreground" title={parte.motivo.texto}>
