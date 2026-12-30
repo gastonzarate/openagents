@@ -101,9 +101,8 @@ export function MobileHeader() {
               </SheetContent>
             </Sheet>
 
-            <div className="size-7 shrink-0 overflow-hidden">
-              <Image src="/logo-black.png" alt="" width={28} height={28} className="size-full object-contain dark:hidden" />
-              <Image src="/logo-white.png" alt="" width={28} height={28} className="size-full object-contain hidden dark:block" />
+            <div className="size-7 shrink-0 overflow-hidden rounded-md ring-1 ring-border">
+              <Image src="/openews/el-parte.svg" alt="" width={28} height={28} unoptimized className="size-full object-cover" />
             </div>
 
             <span className="text-sm font-medium truncate">

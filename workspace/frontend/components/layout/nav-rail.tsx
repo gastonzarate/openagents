@@ -152,23 +152,10 @@ export function NavRail() {
           )}
         >
           <span
-            className="flex size-5 shrink-0 items-center justify-center overflow-hidden"
+            className="flex size-5 shrink-0 items-center justify-center overflow-hidden rounded ring-1 ring-border"
             title={workspaceLabel}
           >
-            <Image
-              src="/logo-black.png"
-              alt=""
-              width={20}
-              height={20}
-              className="size-full object-contain dark:hidden"
-            />
-            <Image
-              src="/logo-white.png"
-              alt=""
-              width={20}
-              height={20}
-              className="hidden size-full object-contain dark:block"
-            />
+            <Image src="/openews/el-parte.svg" alt="" width={20} height={20} unoptimized className="size-full object-cover" />
           </span>
 
           {showLabels && (

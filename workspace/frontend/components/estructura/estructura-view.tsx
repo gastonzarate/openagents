@@ -8,7 +8,7 @@
  */
 
 import * as React from 'react';
-import { ChevronRight, CircleCheck, CircleDashed, CircleMinus, CircleX, User, X } from 'lucide-react';
+import { ArrowDown, ArrowRight, ChevronRight, CircleCheck, CircleDashed, CircleMinus, CircleX, User, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 export const ESTRUCTURA_API = '/openews-estructura/api/estructura';
@@ -54,6 +54,12 @@ const hora = (iso: string | null | undefined) =>
   iso ? new Date(iso).toLocaleString('es-AR', { timeZone: ZONA, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : '—';
 const soloHora = (iso: string) => new Date(iso).toLocaleTimeString('es-AR', { timeZone: ZONA, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const vueltas = (n: number) => `${n} ${n === 1 ? 'vuelta' : 'vueltas'} hoy`;
+const dia = (iso: string) => new Date(iso).toLocaleDateString('es-AR', { timeZone: ZONA, day: '2-digit', month: '2-digit' });
+/** D-43: a failure is only "current" if it happened today (ART); an older one is history, not today's state. */
+const esDeHoy = (iso: string | null | undefined, ahora: string) => !!iso && dia(iso) === dia(ahora);
+/** D-43: the API cuts run titles at 200 characters; never show a half word («que_»), end on a whole word with «…». */
+const LARGO_TITULO = 200;
+const sinCorte = (t: string) => (t.length >= LARGO_TITULO ? `${t.replace(/\S*$/, '').trimEnd()}…` : t);
 
 function EstadoMarca({ estado, className }: { estado: Estado; className?: string }) {
   const e = ESTADO[estado || 'sin_datos'];
@@ -105,18 +111,14 @@ export function EstructuraView() {
   return (
     <div className="flex h-full min-h-0 bg-background">
       <div className="min-w-0 flex-1 overflow-auto p-6">
-        <div className="mb-5 flex flex-wrap items-baseline justify-between gap-2">
+        <div className="mb-6 flex flex-wrap items-baseline justify-between gap-2">
           <div>
-            <h1 className="text-lg font-semibold">Estructura de la redacción</h1>
-            <p className="text-sm text-muted-foreground">Cómo sale una noticia, de los buscadores a la publicación. Abrí una etapa para ver sus agentes; tocá un agente para editar su prompt o su configuración.</p>
+            <h1 className="text-lg font-semibold">Cómo sale una noticia</h1>
+            <p className="text-sm text-muted-foreground">De los buscadores a la publicación: lo que sale de cada etapa entra en la siguiente. Abrí una etapa para ver sus agentes; tocá un agente para editar su prompt o su configuración.</p>
           </div>
           <p className="text-xs text-muted-foreground tabular-nums">
             {falla ? <span className="text-red-600 dark:text-red-400">No se pudieron leer los datos ({falla})</span> : datos ? (
-              <>
-                <span className="max-sm:block">Desde 00:00 ART</span>
-                <span className="sm:before:mx-1.5 sm:before:content-['·']" />
-                <span className="max-sm:block">Actualizado {soloHora(datos.generado)}</span>
-              </>
+              <span className="whitespace-nowrap">Desde 00:00 ART<span className="mx-1.5" aria-hidden>·</span>Actualizado {soloHora(datos.generado)}</span>
             ) : 'Cargando…'}
           </p>
         </div>
@@ -125,14 +127,14 @@ export function EstructuraView() {
           <SeccionAbierta parte={parte} rol={rol} onAgente={setRol} onVolver={() => { setParteId(null); setRol(null); }} />
         ) : (
           <>
-            <ol className="grid gap-3 md:grid-cols-3 xl:grid-cols-6">
-              {linea.map((p, i) => <TarjetaParte key={p.id} parte={p} paso={i + 1} onClick={() => setParteId(p.id)} />)}
+            <ol className="grid gap-4 md:grid-cols-3 md:gap-x-6 xl:grid-cols-6" aria-label="Etapas, en orden">
+              {linea.map((p, i) => <TarjetaParte key={p.id} parte={p} paso={i + 1} ahora={datos!.generado} sigue={i < linea.length - 1 ? (i % 3 === 2 ? 'fila' : 'si') : 'no'} onClick={() => setParteId(p.id)} />)}
             </ol>
             {fuera.length > 0 && (
               <div className="mt-6">
                 <h2 className="mb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">Fuera de la línea</h2>
                 <ol className="grid gap-3 md:grid-cols-3 xl:grid-cols-6">
-                  {fuera.map((p) => <TarjetaParte key={p.id} parte={p} onClick={() => setParteId(p.id)} />)}
+                  {fuera.map((p) => <TarjetaParte key={p.id} parte={p} ahora={datos!.generado} onClick={() => setParteId(p.id)} />)}
                 </ol>
               </div>
             )}
@@ -147,21 +149,41 @@ export function EstructuraView() {
   );
 }
 
-function TarjetaParte({ parte, paso, onClick }: { parte: Parte; paso?: number; onClick: () => void }) {
+/** D-43: what waits is the actionable number: orange pill when something waits, quiet text at 0. */
+function Esperan({ n }: { n: number }) {
+  return n ? (
+    <span className="inline-flex shrink-0 items-center rounded-full bg-orange-100 px-2 py-0.5 text-xs font-semibold tabular-nums text-orange-800 dark:bg-orange-500/15 dark:text-orange-300">{n} {n === 1 ? 'espera' : 'esperan'}</span>
+  ) : <span className="shrink-0 text-xs tabular-nums text-muted-foreground">0 esperan</span>;
+}
+
+/**
+ * sigue: 'si' = the next stage is beside this one (arrow to the right on md/xl, line down on phones);
+ * 'fila' = the next stage starts the next row on md (arrow only on xl and phones); 'no' = last stage.
+ */
+function TarjetaParte({ parte, paso, ahora, sigue = 'no', onClick }: { parte: Parte; paso?: number; ahora: string; sigue?: 'si' | 'fila' | 'no'; onClick: () => void }) {
+  const esperan = parte.esperan?.length ? parte.esperan.reduce((t, x) => t + x.n, 0) : null;
+  const fallaVieja = parte.estado === 'error' && !!parte.motivo && !esDeHoy(parte.motivo.inicio, ahora);
   return (
-    <li>
+    <li className="relative">
       <button type="button" onClick={onClick} className="flex h-full w-full flex-col gap-2 rounded-lg border bg-card p-3 text-left transition-colors hover:bg-accent">
         <div className="flex items-center gap-2">
           {paso && <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-muted text-[11px] font-medium tabular-nums">{paso}</span>}
           <span className="min-w-0 font-medium">{parte.nombre}</span>
-          <ChevronRight className="ml-auto size-4 shrink-0 text-muted-foreground" aria-hidden />
+          {esperan !== null && <span className="ml-auto"><Esperan n={esperan} /></span>}
+          <ChevronRight className={cn('size-4 shrink-0 text-muted-foreground', esperan === null && 'ml-auto')} aria-hidden />
         </div>
-        {parte.persona ? <Persona nombre={parte.persona} /> : <EstadoMarca estado={parte.estado} />}
+        {parte.persona ? <Persona nombre={parte.persona} /> : fallaVieja ? (
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground">
+            <CircleMinus className="size-3.5 shrink-0" aria-hidden />
+            Sin actividad hoy · última {dia(parte.motivo!.inicio!)}
+          </span>
+        ) : <EstadoMarca estado={parte.estado} />}
         <p className="text-xs text-muted-foreground">{parte.objetivo}</p>
         {parte.estado === 'error' && parte.motivo && (
-          <p className="line-clamp-3 text-xs text-red-700 dark:text-red-300"><span className="font-medium">{parte.motivo.rol}, {hora(parte.motivo.inicio)}:</span> {parte.motivo.texto}</p>
+          <p className="line-clamp-2 text-xs text-muted-foreground" title={parte.motivo.texto}>
+            <span className="text-foreground/80">{fallaVieja ? 'Último error' : parte.motivo.rol} · {fallaVieja ? `${parte.motivo.rol}, ` : ''}{hora(parte.motivo.inicio)}:</span> {parte.motivo.texto}
+          </p>
         )}
-        {(() => { const n = (parte.esperan || []).reduce((t, x) => t + x.n, 0); return parte.esperan?.length ? <p className={cn('text-xs tabular-nums', n ? 'font-medium' : 'text-muted-foreground')}>{n} {n === 1 ? 'espera' : 'esperan'}</p> : null; })()}
         {parte.publicadosHoy && <p className="text-xs tabular-nums">{parte.publicadosHoy.hoy} reels publicados hoy · último {hora(parte.publicadosHoy.ultimo)}</p>}
         {/* T-1127: por red, con data.reels.redes */}
         {parte.publicadosHoy?.porRed?.length ? <p className="text-xs tabular-nums text-muted-foreground">{parte.publicadosHoy.porRed.map((r) => `${r.nombre} ${r.hoy}`).join(' · ')}</p> : null}
@@ -171,6 +193,16 @@ function TarjetaParte({ parte, paso, onClick }: { parte: Parte; paso?: number; o
         </div>
         <p className="text-xs"><span className="text-muted-foreground">Sale:</span> {parte.sale}</p>
       </button>
+      {sigue !== 'no' && (
+        <>
+          {/* Phones: vertical guide from this stage's number down to the next one. */}
+          <span aria-hidden className="pointer-events-none absolute left-[21px] top-full flex h-4 w-0.5 bg-muted-foreground/40 md:hidden" />
+          {/* md/xl: arrow in the gap, level with the numbers. */}
+          <span aria-hidden className={cn('pointer-events-none absolute left-full top-[22px] z-10 hidden w-6 -translate-y-1/2 justify-center text-muted-foreground', sigue === 'si' ? 'md:flex' : 'xl:flex')}>
+            <ArrowRight className="size-4" />
+          </span>
+        </>
+      )}
     </li>
   );
 }
@@ -216,8 +248,8 @@ function SeccionAbierta({ parte, rol, onAgente, onVolver }: { parte: Parte; rol:
       {parte.persona && <p className="text-sm">Esta parte la hace {parte.persona} en el Inbox.</p>}
       <div className="flex flex-wrap items-start gap-3">
         {enCanal.length > 0 && (
-          <div className="rounded-xl border-2 border-dashed p-3">
-            <p className="mb-2 text-xs text-muted-foreground">Canal: {parte.canal}</p>
+          <div className="rounded-xl border-2 border-dashed border-muted-foreground/35 p-3">
+            <p className="mb-2 text-xs text-muted-foreground">Comparten el {parte.canal?.startsWith('canal') ? parte.canal : `canal #${parte.canal}`}</p>
             <div className="flex flex-wrap gap-3">{enCanal.map((a) => <TarjetaAgente key={a.rol} a={a} activo={rol === a.rol} onClick={() => onAgente(a.rol)} />)}</div>
           </div>
         )}
@@ -240,10 +272,11 @@ function PanelAgente({ agente: a, onCerrar }: { agente: Agente; onCerrar: () => 
   const [res, setRes] = React.useState<Guardado | null>(null);
   const [lista, setLista] = React.useState<Vuelta[] | null>(null);
   const [verTodas, setVerTodas] = React.useState(false);
+  const [abiertas, setAbiertas] = React.useState<Set<number>>(new Set());
 
   React.useEffect(() => {
     let vivo = true;
-    setOrig(null); setRes(null); setCargaFalla(null); setLista(null); setVerTodas(false);
+    setOrig(null); setRes(null); setCargaFalla(null); setLista(null); setVerTodas(false); setAbiertas(new Set());
     fetch(`/openews-estructura/api/estructura/agente?rol=${encodeURIComponent(a.rol)}`, { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((d) => {
@@ -287,7 +320,7 @@ function PanelAgente({ agente: a, onCerrar }: { agente: Agente; onCerrar: () => 
   };
 
   const e = ESTADO[a.estado || 'sin_datos'];
-  const pestañas: [Pestaña, string][] = [['prompt', 'Prompt'], ['config', 'Configuración'], ['vueltas', 'Vueltas de hoy']];
+  const pestañas: [Pestaña, string, string][] = [['prompt', 'Prompt', 'Prompt'], ['config', 'Configuración', 'Config.'], ['vueltas', 'Vueltas de hoy', 'Vueltas']];
   const visibles = lista ? (verTodas ? lista : lista.slice(0, 4)) : [];
   return (
     <aside className="relative flex w-full max-w-xl shrink-0 flex-col border-l bg-card max-md:fixed max-md:inset-0 max-md:z-50 max-md:max-w-none">
@@ -305,13 +338,16 @@ function PanelAgente({ agente: a, onCerrar }: { agente: Agente; onCerrar: () => 
           <p className="mt-1 break-words text-sm leading-5"><span className="text-muted-foreground">Qué pasó: </span>{a.ultima?.motivo || 'Sin detalle registrado'}</p>
         )}
         {a.error && <p className="mt-1 text-xs text-amber-600">Sin datos de vueltas: {a.error}</p>}
-        <div role="tablist" className="mt-3 flex gap-1">
-          {pestañas.map(([k, t]) => (
-            <button key={k} type="button" role="tab" aria-selected={pestaña === k} onClick={() => setPestaña(k)}
-              className={cn('rounded-md px-3 py-1.5 text-sm', pestaña === k ? 'bg-accent font-medium text-foreground' : 'text-muted-foreground hover:text-foreground')}>
-              {k === 'vueltas' ? `${t}${a.vueltasHoy !== null ? ` (${a.vueltasHoy})` : ''}` : t}
-            </button>
-          ))}
+        <div role="tablist" className="mt-3 flex gap-1 max-[390px]:grid max-[390px]:grid-cols-3">
+          {pestañas.map(([k, t, corto]) => {
+            const n = k === 'vueltas' && a.vueltasHoy !== null ? ` (${a.vueltasHoy})` : '';
+            return (
+              <button key={k} type="button" role="tab" aria-selected={pestaña === k} onClick={() => setPestaña(k)}
+                className={cn('whitespace-nowrap rounded-md px-3 py-1.5 text-sm max-[390px]:h-12 max-[390px]:px-1', pestaña === k ? 'bg-accent font-medium text-foreground' : 'text-muted-foreground hover:text-foreground')}>
+                <span className="max-[390px]:hidden">{t}{n}</span><span className="hidden max-[390px]:inline">{corto}{n}</span>
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -342,8 +378,14 @@ function PanelAgente({ agente: a, onCerrar }: { agente: Agente; onCerrar: () => 
                   <li key={i} className="flex gap-3 py-2">
                     <span className="w-12 shrink-0 tabular-nums text-muted-foreground">{soloHora(v.hora)}</span>
                     <span className="min-w-0 flex-1">
-                      <span className="mr-1.5 text-xs text-muted-foreground">{v.tipo}</span>
-                      {v.enlace ? <a href={v.enlace} target="_blank" rel="noreferrer" className="underline-offset-2 hover:underline">{v.titulo}</a> : v.titulo}
+                      <span className={cn('break-words', !abiertas.has(i) && 'line-clamp-3')}>
+                        <span className="mr-1.5 text-xs text-muted-foreground">{v.tipo}</span>
+                        {v.enlace ? <a href={v.enlace} target="_blank" rel="noreferrer" className="underline-offset-2 hover:underline">{sinCorte(v.titulo)}</a> : sinCorte(v.titulo)}
+                      </span>
+                      {v.titulo.length > 140 && (
+                        <button type="button" onClick={() => setAbiertas((s) => { const o = new Set(s); if (o.has(i)) o.delete(i); else o.add(i); return o; })}
+                          className="mt-0.5 text-xs text-primary hover:underline">{abiertas.has(i) ? 'Ver menos' : 'Ver todo'}</button>
+                      )}
                     </span>
                   </li>
                 ))}

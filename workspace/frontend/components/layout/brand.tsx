@@ -35,9 +35,9 @@ export function Brand() {
 
   return (
     <div className="flex items-center gap-2.5 px-2 py-1.5 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
-      <span className="relative flex size-5 shrink-0 items-center justify-center overflow-hidden">
-        <Image src="/logo-black.png" alt="" width={20} height={20} className="size-full object-contain dark:hidden" />
-        <Image src="/logo-white.png" alt="" width={20} height={20} className="size-full object-contain hidden dark:block" />
+      {/* Openews D-43: the visible brand is El Parte (marca/el-parte), not the OpenAgents logo. */}
+      <span className="relative flex size-6 shrink-0 items-center justify-center overflow-hidden rounded-md ring-1 ring-border">
+        <Image src="/openews/el-parte.svg" alt="" width={24} height={24} unoptimized className="size-full object-cover" />
       </span>
 
       <div className="grid min-w-0 flex-1 leading-tight group-data-[collapsible=icon]:hidden">
