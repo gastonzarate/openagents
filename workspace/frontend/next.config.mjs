@@ -32,6 +32,11 @@ const nextConfig = {
         source: '/openews-api/:path*',
         destination: `${process.env.OPENAGENTS_LOCAL_API_URL}/:path*`,
       }] : []),
+      // Openews T-1088: data of the «Estructura» view (scripts/vista.js /api/estructura → scripts/v2/estructura.js).
+      {
+        source: '/openews-estructura/:path*',
+        destination: `${process.env.OPENEWS_ESTRUCTURA_URL || 'http://127.0.0.1:3010'}/:path*`,
+      },
       {
         source: '/wsapi/:path*',
         destination: `${process.env.WORKSPACE_DEV_API_TARGET || 'https://workspace-endpoint.openagents.org'}/:path*`,

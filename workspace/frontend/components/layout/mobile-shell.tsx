@@ -19,6 +19,7 @@ import { NewThreadDialogHost } from '@/components/threads/new-thread-dialog-host
 import { ThreadList } from '@/components/threads/thread-list';
 import { WorkflowsView } from '@/components/workflows/workflows-view';
 import { AgentMapView } from '@/components/agent-map/agent-map-view';
+import { EstructuraView } from '@/components/estructura/estructura-view';
 import { useLayout } from './layout-context';
 import { MobileHeader } from './mobile-header';
 import { OnboardingSurfaceContext } from './onboarding-surface';
@@ -76,6 +77,10 @@ export function MobileShell({
           ) : viewMode === 'workflows' ? (
             <div className="h-full bg-background overflow-hidden">
               <WorkflowsView />
+            </div>
+          ) : viewMode === 'estructura' ? (
+            <div className="h-full bg-background overflow-hidden">
+              <EstructuraView />
             </div>
           ) : viewMode === 'map' ? (
             <div className="h-full bg-background overflow-hidden">

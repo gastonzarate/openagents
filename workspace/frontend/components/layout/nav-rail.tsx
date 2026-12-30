@@ -5,7 +5,7 @@ import * as React from 'react';
 import Image from 'next/image';
 import {
 BookOpen,Bot,CircleDot,CalendarClock,FileText,Globe,
-Inbox,Mail,MessageSquare,Network,Sparkles,Waypoints
+Inbox,Mail,MessageSquare,Network,Sparkles,Waypoints,Workflow
 } from 'lucide-react';
 import {
 Sidebar,
@@ -110,6 +110,8 @@ export function NavRail() {
     // v1.1 M2: team specialists directory
     { mode: 'agents', label: t('collab.viewAgents'), icon: <Bot /> },
     ...(AGENT_MAP_URL ? [{ mode: 'map' as const, label: t('views.agentMap'), icon: <Network /> }] : []),
+    // Openews T-1088: newsroom structure (scripts/v2/estructura.js).
+    { mode: 'estructura', label: 'Estructura', icon: <Workflow /> },
   ];
 
   const onboarding = useOnboardingSurface();

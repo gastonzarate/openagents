@@ -4,7 +4,7 @@ import { useOnboardingSurface, useDismissOnboarding, useWelcomeSurface, useWelco
 import { isRoutineSession, isIssueWorkSession } from '@/lib/conversation-list';
 
 import {
-  BookOpen, Bot, CircleDot, CalendarClock, FileText, Globe, Inbox, MessageSquare, Sparkles, Waypoints, Network,
+  BookOpen, Bot, CircleDot, CalendarClock, FileText, Globe, Inbox, MessageSquare, Sparkles, Waypoints, Network, Workflow,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { UnreadBadge } from '@/components/ui/unread-badge';
@@ -97,6 +97,8 @@ export function NavMain({ onNavigate }: { onNavigate?: () => void }) {
           // v1.1 M2: team specialists directory
           { mode: 'agents', label: t('collab.viewAgents'), icon: <Bot /> },
           ...(AGENT_MAP_URL ? [{ mode: 'map', label: t('views.agentMap'), icon: <Network /> }] : []),
+          // Openews T-1088: newsroom structure (scripts/v2/estructura.js).
+          { mode: 'estructura', label: 'Estructura', icon: <Workflow /> },
         ] as NavItem[])
       : []),
   ];
