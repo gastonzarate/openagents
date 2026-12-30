@@ -110,7 +110,7 @@ export function EstructuraView() {
 
   return (
     <div className="flex h-full min-h-0 bg-background">
-      <div className="min-w-0 flex-1 overflow-auto p-6">
+      <div className="@container min-w-0 flex-1 overflow-auto p-4 sm:p-6">
         <div className="mb-6 flex flex-wrap items-baseline justify-between gap-2">
           <div>
             <h1 className="text-lg font-semibold">Cómo sale una noticia</h1>
@@ -127,13 +127,15 @@ export function EstructuraView() {
           <SeccionAbierta parte={parte} rol={rol} onAgente={setRol} onVolver={() => { setParteId(null); setRol(null); }} />
         ) : (
           <>
-            <ol className="grid gap-4 md:grid-cols-3 md:gap-x-6 xl:grid-cols-6" aria-label="Etapas, en orden">
+            {/* D-44: columns follow the real content width (container), not the window: one column below 720 px,
+                three (≥ 220 px each) up to 1400 px, six only above that. */}
+            <ol className="grid gap-4 @min-[720px]:grid-cols-3 @min-[720px]:gap-x-6 @min-[1400px]:grid-cols-6" aria-label="Etapas, en orden">
               {linea.map((p, i) => <TarjetaParte key={p.id} parte={p} paso={i + 1} ahora={datos!.generado} sigue={i < linea.length - 1 ? (i % 3 === 2 ? 'fila' : 'si') : 'no'} onClick={() => setParteId(p.id)} />)}
             </ol>
             {fuera.length > 0 && (
               <div className="mt-6">
                 <h2 className="mb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">Fuera de la línea</h2>
-                <ol className="grid gap-3 md:grid-cols-3 xl:grid-cols-6">
+                <ol className="grid gap-4 @min-[720px]:grid-cols-3 @min-[720px]:gap-x-6 @min-[1400px]:grid-cols-6">
                   {fuera.map((p) => <TarjetaParte key={p.id} parte={p} ahora={datos!.generado} onClick={() => setParteId(p.id)} />)}
                 </ol>
               </div>
@@ -186,9 +188,26 @@ function TarjetaParte({ parte, paso, ahora, sigue = 'no', onClick }: { parte: Pa
             <span className="text-foreground/80">{fallaVieja ? 'Último error' : parte.motivo.rol} · {fallaVieja ? `${parte.motivo.rol}, ` : ''}{hora(parte.motivo.inicio)}:</span> {parte.motivo.texto}
           </p>
         )}
-        {parte.publicadosHoy && <p className="text-xs tabular-nums">{parte.publicadosHoy.hoy} reels publicados hoy · último {hora(parte.publicadosHoy.ultimo)}</p>}
-        {/* T-1127: por red, con data.reels.redes */}
-        {parte.publicadosHoy?.porRed?.length ? <p className="text-xs tabular-nums text-muted-foreground">{parte.publicadosHoy.porRed.map((r) => `${r.nombre} ${r.hoy}`).join(' · ')}</p> : null}
+        {parte.publicadosHoy && (
+          <p className="text-xs tabular-nums">
+            {parte.publicadosHoy.hoy} {parte.publicadosHoy.hoy === 1 ? 'reel publicado' : 'reels publicados'}
+            {parte.publicadosHoy.ultimo && <> · último {esDeHoy(parte.publicadosHoy.ultimo, ahora) ? soloHora(parte.publicadosHoy.ultimo) : hora(parte.publicadosHoy.ultimo)}</>}
+          </p>
+        )}
+        {/* T-1127 / D-44: per network as a 2×2 block, name secondary and the figure first, so a 0 reads at a glance (no alarm color). */}
+        {parte.publicadosHoy?.porRed?.length ? (
+          <div className="rounded-md bg-muted/60 px-2.5 py-2">
+            <p className="mb-1 text-[11px] font-medium text-muted-foreground">Hoy por red</p>
+            <dl className="grid max-w-72 grid-cols-2 gap-x-6 gap-y-1">
+              {parte.publicadosHoy.porRed.map((r) => (
+                <div key={r.red} className="flex min-w-0 items-baseline justify-between gap-2">
+                  <dt className="min-w-0 truncate text-xs text-muted-foreground">{r.nombre}</dt>
+                  <dd className="text-sm font-semibold tabular-nums">{r.hoy}</dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        ) : null}
         <div className="mt-auto flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums">
           {!parte.persona && <span>{`${parte.agentes.length} agente${parte.agentes.length === 1 ? '' : 's'}`}</span>}
           {parte.vueltasHoy !== null && <span>{vueltas(parte.vueltasHoy)}</span>}
@@ -198,9 +217,9 @@ function TarjetaParte({ parte, paso, ahora, sigue = 'no', onClick }: { parte: Pa
       {sigue !== 'no' && (
         <>
           {/* Phones: vertical guide from this stage's number down to the next one. */}
-          <span aria-hidden className="pointer-events-none absolute left-[21px] top-full flex h-4 w-0.5 bg-muted-foreground/40 md:hidden" />
-          {/* md/xl: arrow in the gap, level with the numbers. */}
-          <span aria-hidden className={cn('pointer-events-none absolute left-full top-[22px] z-10 hidden w-6 -translate-y-1/2 justify-center text-muted-foreground', sigue === 'si' ? 'md:flex' : 'xl:flex')}>
+          <span aria-hidden className="pointer-events-none absolute left-[21px] top-full flex h-4 w-0.5 bg-muted-foreground/40 @min-[720px]:hidden" />
+          {/* 3 and 6 columns: arrow in the gap, level with the numbers. */}
+          <span aria-hidden className={cn('pointer-events-none absolute left-full top-[22px] z-10 hidden w-6 -translate-y-1/2 justify-center text-muted-foreground', sigue === 'si' ? '@min-[720px]:flex' : '@min-[1400px]:flex')}>
             <ArrowRight className="size-4" />
           </span>
         </>

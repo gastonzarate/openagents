@@ -25,8 +25,19 @@ function device(userAgent: string, width: number) {
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.restoreAllMocks(); });
 
 it('keeps the desktop layout in a narrow window on a computer', async () => {
-  device(MAC, 600);
+  device(MAC, 900);
   await render();
+  expect(current).toBe(false);
+});
+
+it('uses the phone layout below 768 px whatever the user agent (Openews D-44)', async () => {
+  device(MAC, 390);
+  await render();
+  expect(current).toBe(true);
+  act(() => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 800 });
+    window.dispatchEvent(new Event('resize'));
+  });
   expect(current).toBe(false);
 });
 
