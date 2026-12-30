@@ -22,7 +22,7 @@ export function requestedResource(location: string): { view: ResourceView; id: s
 }
 
 /** Views a link may ask the workspace to open on with `?view=`. */
-export type LinkedView = 'connect';
+export type LinkedView = 'connect' | 'estructura';
 
 /** Where a page's query lives: its own, or the desktop app's hash route (`#/slug?x=1`). */
 function linkQuery(url: URL): { query: URLSearchParams; inHash: URL | null } {
@@ -35,13 +35,15 @@ function linkQuery(url: URL): { query: URLSearchParams; inHash: URL | null } {
 }
 
 /**
- * The view a link asks for (`/slug?view=connect` opens Manage Agents), or null.
+ * The view a link asks for (`/slug?view=connect` opens Manage Agents,
+ * `?view=estructura` the Openews Estructura page), or null.
  * Settings pages link back this way, since a view is not a route of its own.
  */
 export function requestedView(location: string): LinkedView | null {
   try {
     const { query } = linkQuery(new URL(location, 'https://workspace.invalid'));
-    return query.get('view') === 'connect' ? 'connect' : null;
+    const view = query.get('view');
+    return view === 'connect' || view === 'estructura' ? view : null;
   } catch { return null; }
 }
 
