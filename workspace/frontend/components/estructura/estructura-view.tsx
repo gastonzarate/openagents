@@ -25,6 +25,7 @@ interface Parte {
   agentes: Agente[]; vueltasHoy: number | null; estado: Estado;
   motivo?: { rol: string; inicio: string | null; texto: string } | null;
   publicadosHoy?: { hoy: number; ultimo: string | null } | null;
+  esperan?: { rol: string; n: number; texto: string }[];
 }
 
 /** What goes into and comes out of each agent (design v3-seccion). */
@@ -160,6 +161,7 @@ function TarjetaParte({ parte, paso, onClick }: { parte: Parte; paso?: number; o
         {parte.estado === 'error' && parte.motivo && (
           <p className="line-clamp-3 text-xs text-red-700 dark:text-red-300"><span className="font-medium">{parte.motivo.rol}, {hora(parte.motivo.inicio)}:</span> {parte.motivo.texto}</p>
         )}
+        {(() => { const n = (parte.esperan || []).reduce((t, x) => t + x.n, 0); return parte.esperan?.length ? <p className={cn('text-xs tabular-nums', n ? 'font-medium' : 'text-muted-foreground')}>{n} {n === 1 ? 'espera' : 'esperan'}</p> : null; })()}
         {parte.publicadosHoy && <p className="text-xs tabular-nums">{parte.publicadosHoy.hoy} reels publicados hoy · último {hora(parte.publicadosHoy.ultimo)}</p>}
         <div className="mt-auto flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums">
           {!parte.persona && <span>{`${parte.agentes.length} agente${parte.agentes.length === 1 ? '' : 's'}`}</span>}
@@ -203,6 +205,11 @@ function SeccionAbierta({ parte, rol, onAgente, onVolver }: { parte: Parte; rol:
         <p className="mb-4 rounded-md border border-red-200 bg-red-50 p-2 text-sm text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200">
           Falló la última vuelta de {parte.motivo.rol} ({hora(parte.motivo.inicio)}): {parte.motivo.texto}
         </p>
+      )}
+      {parte.esperan && parte.esperan.length > 0 && (
+        <ul className="mb-4 space-y-0.5 text-sm">
+          {parte.esperan.map((x) => <li key={x.rol + x.texto} className="tabular-nums"><span className="font-semibold">{x.n}</span> {x.texto} <span className="text-muted-foreground">· {x.rol}</span></li>)}
+        </ul>
       )}
       {parte.persona && <p className="text-sm">Esta parte la hace {parte.persona} en el Inbox.</p>}
       <div className="flex flex-wrap items-start gap-3">
