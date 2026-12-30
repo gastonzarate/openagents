@@ -18,11 +18,25 @@ interface Agente {
   rol: string; runtime: string | null; modelo: string | null; rutinaCadaMinutos: number | null;
   vueltasHoy: number | null; ultima: { inicio: string | null; fin: string | null; tarea: string | null; motivo?: string | null } | null;
   estado: Estado; error: string | null; prompt: string; enCanal: boolean;
+  publicados?: { hoy: number; ultimo: string | null } | null;
 }
 interface Parte {
   id: string; nombre: string; objetivo: string; sale: string; canal?: string; persona?: string; fueraDeLinea?: boolean;
   agentes: Agente[]; vueltasHoy: number | null; estado: Estado;
+  motivo?: { rol: string; inicio: string | null; texto: string } | null;
+  publicadosHoy?: { hoy: number; ultimo: string | null } | null;
 }
+
+/** What goes into and comes out of each agent (design v3-seccion). */
+const FLUJO: Record<string, [string, string]> = {
+  'buscador-x': ['cuentas de X', 'fuentes al día'], 'buscador-web': ['sitios', 'fuentes al día'], 'buscador-registros': ['registros oficiales', 'fuentes al día'],
+  'detective-x': ['posteos de X', 'bosquejo de noticia'], 'detective-web': ['páginas web', 'bosquejo de noticia'],
+  'detective-registros': ['Boletín y registros', 'bosquejo de noticia'], 'detective-medios': ['portales', 'bosquejo de noticia'],
+  editor: ['bosquejos de los detectives', 'noticia final'], auditor: ['noticia final', 'veredicto'],
+  guionista: ['noticia aprobada', 'guion'], 'editor-guion': ['guion', 'guion revisado'], semanal: ['noticias de la semana', 'video semanal'],
+  publicador: ['reel aprobado', 'hora de salida y respuestas'], comentarios: ['comentarios', 'respuestas'],
+  reparador: ['fallas de errores-sistema', 'arreglo'], armador: ['pedidos de armado', 'cambio armado'],
+};
 interface Datos { generado: string; desde: string; partes: Parte[]; sinParte: string[] }
 
 // Each state has its own word and icon shape, so it reads without relying on color.
@@ -143,6 +157,10 @@ function TarjetaParte({ parte, paso, onClick }: { parte: Parte; paso?: number; o
         </div>
         {parte.persona ? <Persona nombre={parte.persona} /> : <EstadoMarca estado={parte.estado} />}
         <p className="text-xs text-muted-foreground">{parte.objetivo}</p>
+        {parte.estado === 'error' && parte.motivo && (
+          <p className="line-clamp-3 text-xs text-red-700 dark:text-red-300"><span className="font-medium">{parte.motivo.rol}, {hora(parte.motivo.inicio)}:</span> {parte.motivo.texto}</p>
+        )}
+        {parte.publicadosHoy && <p className="text-xs tabular-nums">{parte.publicadosHoy.hoy} reels publicados hoy · último {hora(parte.publicadosHoy.ultimo)}</p>}
         <div className="mt-auto flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums">
           {!parte.persona && <span>{`${parte.agentes.length} agente${parte.agentes.length === 1 ? '' : 's'}`}</span>}
           {parte.vueltasHoy !== null && <span>{vueltas(parte.vueltasHoy)}</span>}
@@ -164,6 +182,11 @@ function TarjetaAgente({ a, activo, onClick }: { a: Agente; activo: boolean; onC
       <span className="text-xs text-muted-foreground">{a.runtime || '—'} · {a.modelo || '—'}</span>
       <span className="text-xs tabular-nums">{a.vueltasHoy === null ? 'Sin vueltas registradas' : vueltas(a.vueltasHoy)}</span>
       <span className="text-xs text-muted-foreground tabular-nums">Última: {hora(a.ultima?.inicio)}</span>
+      {FLUJO[a.rol] && (
+        <span className="mt-1 border-t pt-1 text-xs"><span className="text-muted-foreground">Entra:</span> {FLUJO[a.rol][0]}<br /><span className="text-muted-foreground">Sale:</span> {FLUJO[a.rol][1]}</span>
+      )}
+      {a.estado === 'error' && a.ultima?.motivo && <span className="line-clamp-2 text-xs text-red-700 dark:text-red-300">{a.ultima.motivo}</span>}
+      {a.publicados && <span className="text-xs tabular-nums">{a.publicados.hoy} reels publicados hoy</span>}
     </button>
   );
 }
@@ -175,7 +198,12 @@ function SeccionAbierta({ parte, rol, onAgente, onVolver }: { parte: Parte; rol:
     <div>
       <button type="button" onClick={onVolver} className="mb-3 text-sm text-muted-foreground hover:text-foreground">← Todas las partes</button>
       <h2 className="text-base font-semibold">{parte.nombre}</h2>
-      <p className="mb-4 text-sm text-muted-foreground">{parte.objetivo} · Sale: {parte.sale}</p>
+      <p className="mb-2 text-sm text-muted-foreground">{parte.objetivo} · Sale: {parte.sale}</p>
+      {parte.estado === 'error' && parte.motivo && (
+        <p className="mb-4 rounded-md border border-red-200 bg-red-50 p-2 text-sm text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200">
+          Falló la última vuelta de {parte.motivo.rol} ({hora(parte.motivo.inicio)}): {parte.motivo.texto}
+        </p>
+      )}
       {parte.persona && <p className="text-sm">Esta parte la hace {parte.persona} en el Inbox.</p>}
       <div className="flex flex-wrap items-start gap-3">
         {enCanal.length > 0 && (
